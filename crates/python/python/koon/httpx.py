@@ -101,7 +101,7 @@ def _error(err: KoonError, request: httpx.Request, reading: bool = False):
     if code == "INVALID_ARGUMENT":
         return None
     if code == "TIMEOUT":
-        cls = httpx.ReadTimeout
+        cls = httpx.ConnectTimeout if err.phase == "connect" else httpx.ReadTimeout
     elif code in ("HTTP2_ERROR", "HTTP3_ERROR", "QUIC_ERROR", "PROTOCOL_ERROR"):
         cls = httpx.RemoteProtocolError
     elif reading:

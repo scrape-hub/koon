@@ -172,6 +172,8 @@ pub(super) struct SafariRequest<'h> {
     pub method: &'h Method,
     pub uri: &'h Uri,
     pub mode: Mode,
+    pub sync_xhr: bool,
+    pub reload: bool,
     pub secure: bool,
     pub body: bool,
     pub ios: bool,
@@ -263,7 +265,9 @@ pub(super) fn order(request: &SafariRequest) -> (Vec<String>, HeaderDict) {
                 "sec-fetch-site",
                 "user-agent",
             ] {
-                add(&mut map, name);
+                if !(request.sync_xhr && name == "accept") {
+                    add(&mut map, name);
+                }
             }
             if CONDITIONAL
                 .iter()
@@ -300,6 +304,9 @@ pub(super) fn order(request: &SafariRequest) -> (Vec<String>, HeaderDict) {
             {
                 add(&mut map, name);
             }
+            if request.reload {
+                add(&mut map, "cache-control");
+            }
             let late_names: &[&str] = if request.secure {
                 &["sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site"]
             } else {
@@ -308,6 +315,7 @@ pub(super) fn order(request: &SafariRequest) -> (Vec<String>, HeaderDict) {
             for name in late_names {
                 add(&mut late, name);
             }
+
             let mut dict = HeaderDict::with(&map);
             let names: Vec<String> = split(dict.order(), version)
                 .into_iter()

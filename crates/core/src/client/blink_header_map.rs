@@ -7,7 +7,6 @@ const RAPID_SECRET: [u64; 3] = [
 
 const MINIMUM_TABLE_SIZE: usize = 8;
 
-#[allow(clippy::cast_possible_truncation)]
 fn mul128(a: u64, b: u64) -> (u64, u64) {
     let r = u128::from(a) * u128::from(b);
     (r as u64, (r >> 64) as u64)

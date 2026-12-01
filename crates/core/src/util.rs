@@ -6,6 +6,10 @@ pub(crate) fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 pub(crate) fn site(host: &str) -> String {
     let host = host.to_ascii_lowercase();
     if host.parse::<std::net::Ipv4Addr>().is_ok() {

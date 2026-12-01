@@ -50,7 +50,7 @@ impl Brave {
         Ok(brave_profile(major, os))
     }
 
-    /// Latest Brave on the default OS (Windows): the profile the name `brave` resolves to.
+    /// Latest Brave on the default OS ([`super::DEFAULT_OS`]): the profile the name `brave` resolves to.
     #[must_use]
     pub fn latest() -> BrowserProfile {
         brave_profile(Self::LATEST_VERSION, super::DEFAULT_OS)

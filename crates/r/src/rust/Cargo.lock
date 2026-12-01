@@ -118,7 +118,7 @@ dependencies = [
 [[package]]
 name = "btls"
 version = "0.5.5"
-source = "git+https://github.com/scrape-hub/btls.git?tag=koon-2.0.0#90905f3f655f0e6cbda31605b445ec24c9832808"
+source = "git+https://github.com/scrape-hub/btls.git?tag=koon-2.3.0#1c626ecc5960db5b5672c4e278290b5aa701d937"
 dependencies = [
  "bitflags",
  "btls-sys",
@@ -130,7 +130,7 @@ dependencies = [
 [[package]]
 name = "btls-sys"
 version = "0.5.5"
-source = "git+https://github.com/scrape-hub/btls.git?tag=koon-2.0.0#90905f3f655f0e6cbda31605b445ec24c9832808"
+source = "git+https://github.com/scrape-hub/btls.git?tag=koon-2.3.0#1c626ecc5960db5b5672c4e278290b5aa701d937"
 dependencies = [
  "bindgen",
  "cmake",
@@ -695,9 +695,9 @@ dependencies = [
 
 [[package]]
 name = "http"
-version = "1.4.0"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3ba2a386d7f85a81f119ad7498ebe444d2e22c2af0b86b069416ace48b3311a"
+checksum = "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0"
 dependencies = [
  "bytes",
  "itoa",
@@ -705,8 +705,8 @@ dependencies = [
 
 [[package]]
 name = "http2"
-version = "0.5.12"
-source = "git+https://github.com/scrape-hub/http2.git?tag=koon-1.0.0#1736aeda352a2219802aab3ed90baa273d40f63d"
+version = "0.5.20"
+source = "git+https://github.com/scrape-hub/http2.git?tag=koon-2.3.0#f7b90e75a1a7151188df5f9ad15e602221fd9854"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -895,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "koon-core"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "base64",
  "brotli",
@@ -912,6 +912,7 @@ dependencies = [
  "http2",
  "httparse",
  "lru",
+ "memchr",
  "percent-encoding",
  "psl",
  "quinn",
@@ -1171,7 +1172,7 @@ checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
 [[package]]
 name = "quinn"
 version = "0.11.9"
-source = "git+https://github.com/scrape-hub/quinn.git?tag=koon-1.0.0#7d3e4d735b73c1aa05d9957fe4491d91e4e2bf8e"
+source = "git+https://github.com/scrape-hub/quinn.git?tag=koon-2.3.0#c97ea1c658b935ce784e7b28df639422152e2b94"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -1190,7 +1191,7 @@ dependencies = [
 [[package]]
 name = "quinn-btls"
 version = "0.1.0"
-source = "git+https://github.com/scrape-hub/btls.git?tag=koon-2.0.0#90905f3f655f0e6cbda31605b445ec24c9832808"
+source = "git+https://github.com/scrape-hub/btls.git?tag=koon-2.3.0#1c626ecc5960db5b5672c4e278290b5aa701d937"
 dependencies = [
  "btls",
  "btls-sys",
@@ -1206,7 +1207,7 @@ dependencies = [
 [[package]]
 name = "quinn-proto"
 version = "0.11.13"
-source = "git+https://github.com/scrape-hub/quinn.git?tag=koon-1.0.0#7d3e4d735b73c1aa05d9957fe4491d91e4e2bf8e"
+source = "git+https://github.com/scrape-hub/quinn.git?tag=koon-2.3.0#c97ea1c658b935ce784e7b28df639422152e2b94"
 dependencies = [
  "bytes",
  "getrandom 0.3.4",
@@ -1225,7 +1226,7 @@ dependencies = [
 [[package]]
 name = "quinn-udp"
 version = "0.5.14"
-source = "git+https://github.com/scrape-hub/quinn.git?tag=koon-1.0.0#7d3e4d735b73c1aa05d9957fe4491d91e4e2bf8e"
+source = "git+https://github.com/scrape-hub/quinn.git?tag=koon-2.3.0#c97ea1c658b935ce784e7b28df639422152e2b94"
 dependencies = [
  "cfg_aliases",
  "libc",
@@ -1623,7 +1624,7 @@ dependencies = [
 [[package]]
 name = "tokio-btls"
 version = "0.5.5"
-source = "git+https://github.com/scrape-hub/btls.git?tag=koon-2.0.0#90905f3f655f0e6cbda31605b445ec24c9832808"
+source = "git+https://github.com/scrape-hub/btls.git?tag=koon-2.3.0#1c626ecc5960db5b5672c4e278290b5aa701d937"
 dependencies = [
  "btls",
  "tokio",

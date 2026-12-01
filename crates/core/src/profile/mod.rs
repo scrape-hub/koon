@@ -431,13 +431,15 @@ impl Browser {
     }
 
     /// The OS of its profile names without one, and of its `latest()` profile: [`DEFAULT_OS`],
-    /// macOS for Safari, Android for Opera for Android, Samsung Internet and `OkHttp`.
+    /// Windows for Edge (it has no Linux profile), macOS for Safari, Android for Opera for
+    /// Android, Samsung Internet and `OkHttp`.
     #[must_use]
     pub const fn default_os(self) -> Os {
         match self {
+            Self::Edge => Os::Windows,
             Self::Safari => Os::MacOS,
             Self::OperaMobile | Self::Samsung | Self::OkHttp => Os::Android,
-            Self::Chrome | Self::Firefox | Self::Edge | Self::Opera | Self::Brave => DEFAULT_OS,
+            Self::Chrome | Self::Firefox | Self::Opera | Self::Brave => DEFAULT_OS,
         }
     }
 }
@@ -493,10 +495,14 @@ fn prefix_names() -> String {
         .join(", ")
 }
 
-/// OS of a Chrome, Firefox, Edge or Opera profile name without an OS suffix (`chrome`,
+/// OS of a Chrome, Firefox, Edge, Opera or Brave profile name without an OS suffix (`chrome`,
 /// `firefox154`), and of their `latest()` profiles (see [`Browser::default_os`] for the other
-/// browsers).
-pub const DEFAULT_OS: Os = Os::Windows;
+/// browsers): Windows on Windows hosts, Linux on every other.
+pub const DEFAULT_OS: Os = if cfg!(windows) {
+    Os::Windows
+} else {
+    Os::Linux
+};
 
 fn split_os(rest: &str) -> Result<(&str, Option<Os>), Error> {
     if let Some((version, os)) = rest.rsplit_once('-') {
@@ -508,9 +514,15 @@ fn split_os(rest: &str) -> Result<(&str, Option<Os>), Error> {
         .unwrap_or((rest, None)))
 }
 
-fn parse_major(browser: &str, version: &str, min: u32, latest: u32) -> Result<u32, Error> {
+fn parse_major(
+    browser: &str,
+    version: &str,
+    min: u32,
+    latest: u32,
+    default: u32,
+) -> Result<u32, Error> {
     if version.is_empty() {
-        return Ok(latest);
+        return Ok(default);
     }
     version.parse().map_err(|e| {
         let message =
@@ -541,6 +553,7 @@ fn numbered(
 enum Scheme {
     Numbered {
         majors: Vec<u32>,
+        default: u32,
         build: fn(u32, Os) -> Result<BrowserProfile, Error>,
     },
     Safari,
@@ -586,7 +599,15 @@ impl Scheme {
                 Browser::Safari => return Self::Safari,
                 Browser::OkHttp => return Self::OkHttp,
             };
-        Self::Numbered { majors, build }
+        let default = match browser {
+            Browser::Chrome => Chrome::DEFAULT_VERSION,
+            _ => majors[majors.len() - 1],
+        };
+        Self::Numbered {
+            majors,
+            default,
+            build,
+        }
     }
 }
 
@@ -660,9 +681,10 @@ impl BrowserProfile {
     /// Resolve a browser profile by name.
     ///
     /// Accepts formats like:
-    /// - `"chrome"`, `"firefox"`, `"edge"`, `"opera"`: latest version, Windows
-    ///   ([`DEFAULT_OS`]); `"safari"`: latest version, macOS
-    /// - `"chrome152"`, `"firefox154"`: specific version, Windows
+    /// - `"chrome"`: the version Google's update service installs ([`Chrome::DEFAULT_VERSION`]),
+    ///   `"firefox"`, `"edge"`, `"opera"`: latest version, all on [`DEFAULT_OS`] (Windows on
+    ///   Windows hosts, else Linux); `"safari"`: latest version, macOS
+    /// - `"chrome152"`, `"firefox154"`: specific version, [`DEFAULT_OS`]
     /// - `"chrome152-windows"`, `"chrome152-macos"`, `"chrome152-linux"`: specific version + OS
     /// - `"chrome152windows"`, `"chrome152macos"`: the same without a dash (Node.js/Python)
     /// - `"chrome-mobile152"`, `"firefox-mobile154"`, `"safari-mobile26.6"`,
@@ -734,9 +756,13 @@ impl BrowserProfile {
         };
 
         match Scheme::of(browser) {
-            Scheme::Numbered { majors, build } => {
+            Scheme::Numbered {
+                majors,
+                default,
+                build,
+            } => {
                 let (min, latest) = (majors[0], majors[majors.len() - 1]);
-                let major = parse_major(browser.label(), version, min, latest)?;
+                let major = parse_major(browser.label(), version, min, latest, default)?;
                 Ok(numbered(browser, os, major, build(major, os)?))
             }
             Scheme::Safari => {
@@ -760,6 +786,7 @@ impl BrowserProfile {
                     "OkHttp",
                     version,
                     OkHttp::MIN_VERSION,
+                    OkHttp::LATEST_VERSION,
                     OkHttp::LATEST_VERSION,
                 )?;
                 Ok(numbered(browser, os, major, OkHttp::version(major)?))

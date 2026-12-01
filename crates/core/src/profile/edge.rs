@@ -41,10 +41,10 @@ impl Edge {
         Ok(edge_profile(row, os))
     }
 
-    /// Latest Edge on the default OS (Windows): the profile the name `edge` resolves to.
+    /// Latest Edge on Windows: the profile the name `edge` resolves to.
     #[must_use]
     pub fn latest() -> BrowserProfile {
-        edge_profile(last_row(EDGE_FULL_VERSIONS), super::DEFAULT_OS)
+        edge_profile(last_row(EDGE_FULL_VERSIONS), Os::Windows)
     }
 }
 
@@ -54,7 +54,7 @@ const EDGE_ANDROID_FULL_VERSIONS: &[(u32, &str)] = &[(153, "153.0.4234.49")];
 
 fn edge_device(os: Os) -> Option<Device> {
     match os {
-        Os::Windows => Some(WINDOWS_DEVICE.with_viewport((1238, 1263))),
+        Os::Windows => Some(WINDOWS_DEVICE.with_viewport((921, 920))),
         Os::MacOS => Some(MACOS_DEVICE.with_viewport((1016, 663))),
         _ => None,
     }

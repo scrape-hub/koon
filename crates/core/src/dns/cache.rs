@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use tokio::sync::OnceCell;
 
 use super::HttpsRecord;
 use crate::Error;
@@ -18,6 +20,7 @@ struct Entry {
 #[derive(Default)]
 pub(super) struct HttpsRecordCache {
     entries: Mutex<HashMap<String, Entry>>,
+    in_flight: Mutex<HashMap<String, Arc<OnceCell<Vec<HttpsRecord>>>>>,
 }
 
 impl HttpsRecordCache {
@@ -65,8 +68,25 @@ impl HttpsRecordCache {
         if let Some(cached) = self.get(hostname) {
             return Ok(cached);
         }
-        let result = fetch().await?;
-        self.insert(hostname, result.clone());
-        Ok(result)
+        let cell = crate::util::lock_recover(&self.in_flight)
+            .entry(hostname.to_string())
+            .or_default()
+            .clone();
+        let result = cell
+            .get_or_try_init(|| async {
+                let records = fetch().await?;
+                self.insert(hostname, records.clone());
+                Ok(records)
+            })
+            .await
+            .cloned();
+        let mut in_flight = crate::util::lock_recover(&self.in_flight);
+        if in_flight
+            .get(hostname)
+            .is_some_and(|running| Arc::ptr_eq(running, &cell))
+        {
+            in_flight.remove(hostname);
+        }
+        result
     }
 }

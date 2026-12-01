@@ -7,12 +7,12 @@ mod tls;
 use crate::Error;
 use crate::tls::config::{TrustAnchorId, TrustAnchorOrder};
 
-use super::{BrowserProfile, HeaderFamily, LanguageSource, Os, UiTable, last_row, table_version};
+use super::{BrowserProfile, HeaderFamily, LanguageSource, Os, UiTable, table_version};
 pub(super) use client_hints::{
     ANDROID_DEVICE, ChromiumUaClientHints, Device, MACOS_DEVICE, WINDOWS_DEVICE,
     chromium_ua_client_hints, chromium_ua_client_hints_on,
 };
-use client_hints::{CHROME_FULL_VERSIONS, full_version_for_os};
+use client_hints::{CHROME_DEFAULT_MAJOR, CHROME_FULL_VERSIONS, full_version_for_os};
 pub(super) use headers::{
     BrandListKind, CHROMIUM_ACCEPT_ENCODING_NO_ZSTD, ChromiumHeaders, chromium_brand_list,
     chromium_headers, set_header,
@@ -40,6 +40,11 @@ impl Chrome {
     /// Newest supported Chrome major version.
     pub const LATEST_VERSION: u32 = CHROME_FULL_VERSIONS[CHROME_FULL_VERSIONS.len() - 1].0;
 
+    /// The Chrome major a name without a version (`chrome`) resolves to: the one Google's update
+    /// service installs, which stays behind [`LATEST_VERSION`](Self::LATEST_VERSION) while a new
+    /// major rolls out.
+    pub const DEFAULT_VERSION: u32 = CHROME_DEFAULT_MAJOR;
+
     /// Operating systems Chrome profiles exist for.
     pub const PLATFORMS: &'static [Os] = &[Os::Windows, Os::MacOS, Os::Linux, Os::Android];
 
@@ -63,13 +68,17 @@ impl Chrome {
         Ok(chrome_profile(row, os, trust_anchor_ids))
     }
 
-    /// Latest Chrome on the default OS (Windows): the profile the name `chrome` resolves to.
+    /// Chrome [`DEFAULT_VERSION`](Self::DEFAULT_VERSION) on the default OS ([`super::DEFAULT_OS`]): the profile
+    /// the name `chrome` resolves to.
     #[must_use]
     pub fn latest() -> BrowserProfile {
-        let row = last_row(CHROME_FULL_VERSIONS);
+        let row = *CHROME_FULL_VERSIONS
+            .iter()
+            .find(|row| row.0 == Self::DEFAULT_VERSION)
+            .expect("the default Chrome version has a row");
         let trust_anchor_ids =
             chromium_trust_anchor_ids(row.0, row.0 >= CHROME_TRUST_ANCHORS_VERSION)
-                .expect("the latest Chrome version's Chrome Root Store is embedded");
+                .expect("the default Chrome version's Chrome Root Store is embedded");
         chrome_profile(row, super::DEFAULT_OS, trust_anchor_ids)
     }
 }

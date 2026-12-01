@@ -11,5 +11,9 @@ const entry = LIBS[process.platform];
 if (!entry) throw new Error(`unsupported platform: ${process.platform}`);
 
 execFileSync('cargo', ['build', '--release', '-p', 'koon-node'], { stdio: 'inherit' });
-const target = process.env.CARGO_TARGET_DIR || path.resolve(__dirname, '../../target');
+const metadata = execFileSync('cargo', ['metadata', '--format-version', '1', '--no-deps'], {
+  encoding: 'utf8',
+  maxBuffer: 64 * 1024 * 1024,
+});
+const target = JSON.parse(metadata).target_directory;
 fs.copyFileSync(path.join(target, 'release', entry[0]), path.join(__dirname, entry[1]));

@@ -2,11 +2,23 @@ use http::{Method, Uri};
 
 use super::Family;
 
+/// The value of the first header named `name`, ignoring ASCII case.
 pub fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
         .map(|(_, v)| v.as_str())
+}
+
+pub(crate) fn is_cors_preflight(
+    method: &Method,
+    client: &[(String, String)],
+    request: &[(String, String)],
+) -> bool {
+    *method == Method::OPTIONS
+        && [client, request]
+            .iter()
+            .any(|headers| header_value(headers, "access-control-request-method").is_some())
 }
 
 pub(super) fn merge_caller_headers(

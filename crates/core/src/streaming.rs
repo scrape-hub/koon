@@ -4,7 +4,11 @@ use std::time::Duration;
 
 use crate::client::ContentDecoder;
 use crate::client::body::{BodyStream, ResponseParts};
+use crate::client::headers::header_value;
+use crate::client::response::decompress_body_pooled;
 use crate::error::{Error, Phase};
+
+const DIRECT_BODY_MIN: u64 = 1 << 20;
 
 /// A streaming HTTP response that delivers the body in chunks. Unlike
 /// [`HttpResponse`](crate::client::HttpResponse), the body is not buffered: each
@@ -35,6 +39,7 @@ pub struct StreamingResponse {
     pub redirect: Option<crate::Redirect>,
     body: BodyStream,
     idle_timeout: Duration,
+    head_at: std::time::Instant,
     bytes_sent: u64,
     bytes_received: u64,
     total_received: Arc<AtomicU64>,
@@ -62,6 +67,7 @@ impl StreamingResponse {
             redirect: None,
             body: parts.body,
             idle_timeout,
+            head_at: parts.head_at,
             bytes_sent: parts.bytes_sent,
             bytes_received: parts.head_bytes,
             total_received,
@@ -71,6 +77,13 @@ impl StreamingResponse {
     }
 
     /// Approximate bytes sent for this request (headers + body).
+    /// The most bytes a decoded or collected body may have
+    /// ([`ClientBuilder::max_response_body`](crate::client::ClientBuilder::max_response_body)).
+    #[must_use]
+    pub const fn max_body(&self) -> u64 {
+        self.max_body
+    }
+
     pub fn bytes_sent(&self) -> u64 {
         self.bytes_sent
     }
@@ -89,6 +102,66 @@ impl StreamingResponse {
     pub fn decode_content(&mut self) -> bool {
         self.decoder = ContentDecoder::for_headers(&self.headers).map(|d| d.limit(self.max_body));
         self.decoder.is_some()
+    }
+
+    /// The length of a body that a binding can read straight into a buffer of its own: one of a
+    /// known size of at least 1 MiB (and at most
+    /// [`max_body`](Self::max_body)) that is not encoded, has no transfer coding and is not
+    /// bodiless. `head` says whether the request was a HEAD. Read it with
+    /// [`next_chunk_by_deadline`](Self::next_chunk_by_deadline); any other body goes through
+    /// [`collect_decoded`](Self::collect_decoded).
+    #[must_use]
+    pub fn direct_body_len(&self, head: bool) -> Option<usize> {
+        if head || matches!(self.status, 100..=199 | 204 | 304) {
+            return None;
+        }
+        if header_value(&self.headers, "transfer-encoding").is_some() {
+            return None;
+        }
+        let encoded = header_value(&self.headers, "content-encoding")
+            .is_some_and(|e| !e.trim().eq_ignore_ascii_case("identity"));
+        header_value(&self.headers, "content-length")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|len| !encoded && (DIRECT_BODY_MIN..=self.max_body).contains(len))
+            .and_then(|len| usize::try_from(len).ok())
+    }
+
+    fn body_deadline(&self) -> tokio::time::Instant {
+        tokio::time::Instant::from_std(self.head_at) + self.idle_timeout
+    }
+
+    /// [`next_chunk()`](Self::next_chunk), which also gives up with [`Error::Timeout`] once the
+    /// client's timeout has passed since the head arrived.
+    pub async fn next_chunk_by_deadline(&mut self) -> Option<Result<Vec<u8>, Error>> {
+        let deadline = self.body_deadline();
+        match tokio::time::timeout_at(deadline, self.next_chunk()).await {
+            Ok(chunk) => chunk,
+            Err(_) => Some(Err(Error::Timeout.in_phase(Phase::Body))),
+        }
+    }
+
+    /// Read the rest of the body, decoded like [`decode_content()`](Self::decode_content) (do not
+    /// call that as well), into a single buffer, within the client's timeout after the head
+    /// arrived. The Content-Length is reserved up front and an encoded body of more than 1 MiB is
+    /// decoded on tokio's blocking pool. Errors as [`collect_body()`](Self::collect_body); all are
+    /// in [`Phase::Body`].
+    pub async fn collect_decoded(&mut self) -> Result<Vec<u8>, Error> {
+        let encoding = header_value(&self.headers, "content-encoding").map(str::to_string);
+        let size_hint = header_value(&self.headers, "content-length")
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let max = self.max_body;
+        let deadline = self.body_deadline();
+        let raw = tokio::time::timeout_at(deadline, self.body.collect(size_hint, max))
+            .await
+            .map_err(|_| Error::Timeout)
+            .and_then(|raw| raw)
+            .map_err(|e| e.in_phase(Phase::Body))?;
+        self.bytes_received += raw.len() as u64;
+        self.total_received
+            .fetch_add(raw.len() as u64, Ordering::Relaxed);
+        decompress_body_pooled(raw, encoding, max)
+            .await
+            .map_err(|e| e.in_phase(Phase::Body))
     }
 
     /// Receive the next body chunk. Returns `None` when the body is complete. Fails with
@@ -126,6 +199,34 @@ impl StreamingResponse {
                 result => return Some(result),
             }
         }
+    }
+
+    pub(crate) async fn peek_body(&mut self, limit: usize) -> Result<Option<Vec<u8>>, Error> {
+        let mut read = std::collections::VecDeque::new();
+        let mut length = 0;
+        let complete = loop {
+            let chunk = tokio::time::timeout(self.idle_timeout, self.body.next())
+                .await
+                .map_err(|_| Error::Timeout)
+                .and_then(|chunk| chunk)
+                .map_err(|e| e.in_phase(Phase::Body))?;
+            let Some(chunk) = chunk else {
+                break true;
+            };
+            length += chunk.len();
+            read.push_back(chunk);
+            if length > limit {
+                break false;
+            }
+        };
+        let whole = complete.then(|| {
+            read.iter()
+                .flat_map(|chunk| chunk.iter().copied())
+                .collect()
+        });
+        let rest = std::mem::replace(&mut self.body, BodyStream::Empty);
+        self.body = BodyStream::Prefixed(read, Box::new(rest));
+        Ok(whole)
     }
 
     /// Read the rest of the body into a single buffer, capped like

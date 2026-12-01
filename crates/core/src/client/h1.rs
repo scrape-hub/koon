@@ -37,6 +37,10 @@ impl super::Client {
             headers,
             slot,
         } = ctx;
+        let resend_unanswered = reused
+            && (self.resend_posts
+                || super::execute::is_idempotent(method)
+                || super::execute::has_idempotency_key(&headers));
         let bytes_sent = if body.is_stream() {
             let stream = body
                 .take_stream()
@@ -59,7 +63,7 @@ impl super::Client {
         let mut reader = BodyReader::new(conn);
         let head = match reader.read_head().await {
             Ok(head) => head,
-            Err(e) if reused && closed_before_response(&e, reader.received()) => {
+            Err(e) if resend_unanswered && closed_before_response(&e, reader.received()) => {
                 return Err(ExchangeError::NotSent(e));
             }
             Err(e) => return Err(ExchangeError::Sent(e)),
@@ -100,6 +104,7 @@ impl super::Client {
             connection_reused: reused,
             bytes_sent,
             head_bytes,
+            head_at: std::time::Instant::now(),
             body,
         })
     }

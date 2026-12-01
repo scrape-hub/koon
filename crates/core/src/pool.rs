@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -38,6 +38,7 @@ pub(crate) struct PoolKey {
     pub port: u16,
     pub proxy: Option<String>,
     pub for_websockets: bool,
+    pub partition: crate::client::partition::Partition,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -97,6 +98,8 @@ pub(crate) struct ConnectionPool {
     timeouts: IdleTimeouts,
     next_id: AtomicU64,
     multiplexed: Mutex<HashMap<PoolKey, Arc<tokio::sync::Mutex<()>>>>,
+    probing: Mutex<HashMap<PoolKey, Arc<tokio::sync::Mutex<()>>>>,
+    h1_known: Mutex<HashSet<PoolKey>>,
     h1_slots: Mutex<HashMap<PoolKey, Arc<tokio::sync::Semaphore>>>,
 }
 
@@ -108,6 +111,8 @@ impl ConnectionPool {
             timeouts,
             next_id: AtomicU64::new(0),
             multiplexed: Mutex::new(HashMap::new()),
+            probing: Mutex::new(HashMap::new()),
+            h1_known: Mutex::new(HashSet::new()),
             h1_slots: Mutex::new(HashMap::new()),
         }
     }
@@ -134,16 +139,19 @@ impl ConnectionPool {
         if total < self.max_size {
             return;
         }
-        let mut ages: Vec<(Instant, PoolKey)> = map
-            .iter()
-            .flat_map(|(k, slot)| {
-                let mux = slot.mux.as_ref().map(|e| e.last_used);
-                let idle = slot.idle.iter().map(|e| e.last_used);
-                mux.into_iter().chain(idle).map(move |t| (t, k.clone()))
-            })
-            .collect();
-        ages.sort_by_key(|(t, _)| *t);
-        for (t, key) in ages.into_iter().take(total + 1 - self.max_size) {
+        for _ in 0..total + 1 - self.max_size {
+            let oldest = map
+                .iter()
+                .flat_map(|(k, slot)| {
+                    let mux = slot.mux.as_ref().map(|e| e.last_used);
+                    let idle = slot.idle.iter().map(|e| e.last_used);
+                    mux.into_iter().chain(idle).map(move |t| (t, k))
+                })
+                .min_by_key(|(t, _)| *t)
+                .map(|(t, k)| (t, k.clone()));
+            let Some((t, key)) = oldest else {
+                break;
+            };
             let Some(slot) = map.get_mut(&key) else {
                 continue;
             };
@@ -245,7 +253,26 @@ impl ConnectionPool {
         }
     }
 
+    pub fn has_h3(&self, key: &PoolKey) -> bool {
+        self.lock()
+            .get(key)
+            .and_then(|slot| slot.mux.as_ref())
+            .is_some_and(|entry| matches!(entry.conn.0, Mux::H3(_)))
+    }
+
     pub fn set_multiplexed(&self, key: &PoolKey, multiplexed: bool) {
+        crate::util::lock_recover(&self.probing).remove(key);
+        {
+            let mut h1 = crate::util::lock_recover(&self.h1_known);
+            if multiplexed {
+                h1.remove(key);
+            } else {
+                if h1.len() >= MAX_MULTIPLEXED_ORIGINS {
+                    h1.clear();
+                }
+                h1.insert(key.clone());
+            }
+        }
         let mut known = crate::util::lock_recover(&self.multiplexed);
         if !multiplexed {
             known.remove(key);
@@ -287,11 +314,32 @@ impl ConnectionPool {
         semaphore.acquire_owned().await.ok()
     }
 
-    pub async fn connect_gate(&self, key: &PoolKey) -> Option<OwnedMutexGuard<()>> {
-        let gate = crate::util::lock_recover(&self.multiplexed)
-            .get(key)?
-            .clone();
-        Some(gate.lock_owned().await)
+    pub async fn connect_gate(
+        &self,
+        key: &PoolKey,
+        may_multiplex: bool,
+    ) -> Option<OwnedMutexGuard<()>> {
+        let known = crate::util::lock_recover(&self.multiplexed)
+            .get(key)
+            .cloned();
+        if let Some(gate) = known {
+            return Some(gate.lock_owned().await);
+        }
+        if !may_multiplex || crate::util::lock_recover(&self.h1_known).contains(key) {
+            return None;
+        }
+        let gate = {
+            let mut probing = crate::util::lock_recover(&self.probing);
+            if probing.len() >= MAX_MULTIPLEXED_ORIGINS {
+                probing.retain(|_, gate| Arc::strong_count(gate) > 1);
+            }
+            probing.entry(key.clone()).or_default().clone()
+        };
+        let turn = gate.lock_owned().await;
+        if crate::util::lock_recover(&self.h1_known).contains(key) {
+            return None;
+        }
+        Some(turn)
     }
 
     pub fn clear(&self) {

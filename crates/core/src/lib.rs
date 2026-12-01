@@ -1,6 +1,5 @@
 pub mod client;
 pub mod cookie;
-#[cfg(feature = "doh")]
 pub mod dns;
 pub mod error;
 pub(crate) mod http1;
@@ -17,6 +16,7 @@ pub(crate) mod util;
 pub mod verify;
 pub mod websocket;
 
+pub use client::headers::header_value;
 pub use client::{
     Body, Client, ClientBuilder, ConnectionOptions, ContentDecoder, HttpResponse, IpVersion,
     OnRedirectHook, OnRequestHook, OnResponseHook, Redirect, RequestOptions, SessionExport,

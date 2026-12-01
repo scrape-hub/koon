@@ -7,6 +7,174 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-01
+
+Mostly speed and memory: many requests at once run four to six times as fast
+with a sixth of the CPU or less, on a few threads instead of hundreds, and large
+downloads are no longer held in memory twice. Desktop profiles without an OS now
+take the system koon runs on, so on Linux and macOS they send Linux instead of
+Windows fingerprints (except Edge, which has no Linux profile).
+
+### Performance and memory
+
+- Requests sent at once to a new site wait for the first connection and share
+  it over HTTP/2 and HTTP/3 instead of each opening one. Many requests at once
+  run four times as fast in Python and six times as fast in Node.
+- Python and Node run requests on one worker thread, the CLI on two, instead of
+  one per CPU core. Under load Python uses a few threads instead of hundreds
+  and 60 % less memory.
+- Python: responses reach the event loop in batches, which saves about a third
+  of the CPU when many requests run at once.
+- Python: an uncompressed body of 1 MiB or more is read straight into the
+  `bytes` you get instead of being copied: a 90 MiB download peaks at 97 MB
+  instead of 228 MB.
+- A Chrome client waits for a DNS HTTPS record at most 50 ms past its addresses
+  instead of up to 300 ms, and not at all for IP addresses and `localhost`.
+- An idle HTTP/2 connection takes 45 KB instead of 150 KB, an HTTP/3 connection
+  reserves 64 KiB for incoming packets instead of up to 4 MiB, and certificates
+  are held once however many connections use them.
+- A large body with a Content-Length goes into one buffer of its size instead
+  of one that keeps doubling.
+- `blocked_by` is six times faster (0.1 ms for a typical page).
+- R: an uncompressed body of 1 MiB or more is read straight into the raw vector
+  instead of being copied: a 90 MiB download peaks at 187 MB instead of 312 MB.
+- R on Windows: TLS uses AES-NI (the package lacked BoringSSL's assembly).
+  Together with the direct read, a 90 MiB download takes 0.27 s instead of
+  1.04 s.
+- Python and R: a body under 1 MiB is copied twice instead of three times, and
+  a large compressed body is decoded on a worker thread again.
+- A cookie jar with fewer than 180 cookies is no longer counted per domain after
+  every response, and matching cookies checks once whether the host is an IP
+  address.
+- The connection pool picks the connection to evict without copying every key.
+- Decoded bodies reserve room up front instead of growing by doubling.
+- A request that cannot be restarted by a Critical-CH response no longer copies
+  its headers, and `blocked_by` copies a body only when it is a page.
+- Python and Node: `blocked_by` is worked out when first read.
+- QUIC session state per site is bounded, so a long-running client no longer
+  grows with every site it meets.
+- Concurrent lookups of one host's DNS HTTPS record ask the nameserver once.
+- R: `text` is decoded when first read (small requests 10 % cheaper), and the
+  data frames of headers and cookies are built directly (0.17 ms less per
+  response).
+
+### Added
+
+- Chrome 159, Firefox 160 and 161 (`firefox` is now 161), Edge 158, Brave 1.100
+  (Chromium 158) and Opera 140 and 141 (Chromium 157 and 158).
+- Akamai's bm-verify page is solved, so the request gets the real page. A
+  streaming GET navigation then returns after the first part of an HTML body
+  instead of at the head. `solveChallenges: false` (CLI: `--no-solve`) turns it
+  off.
+- `socksHttp3` (CLI: `--socks-http3`): HTTP/3 through SOCKS5 proxies that relay
+  UDP. Off by default: many proxies relay no UDP, and one whose UDP leaves from
+  another IP than its TCP would switch a session's IP. Suggested in
+  [#16](https://github.com/scrape-hub/koon/pull/16).
+- `resendPosts` (CLI: `--no-resend-posts`): when false, koon no longer sends a
+  POST again after a reused HTTP/1.1 connection drops it before the response,
+  unless the upload broke off midway. It is on by default because Chrome and
+  Firefox resend too. Usually the server closed the idle connection before the
+  POST arrived, but it may have handled it. The `retries` docs wrongly said a
+  POST is never sent twice
+  ([#18](https://github.com/scrape-hub/koon/issues/18)).
+- `earlyHints` (CLI: `--early-hints`): Chromium and Firefox clients load what a
+  103 response preloads, Safari 18 clients open its preconnects, as the
+  browsers do. Off by default.
+- `geoip` (CLI: `--geoip`): Accept-Language from the country of the proxy's exit
+  IP (ipinfo.io, else ipwho.is). Off by default, a `locale` you set wins.
+- An OPTIONS request with `Access-Control-Request-Method` goes out as Chrome's
+  or Firefox's CORS preflight.
+- Rust: `koon_core::header_value`, `PartitionKey::from_export`,
+  `PartitionKey::top_level_site`, `Client::effective_timeout` and
+  `StreamingResponse::max_body`.
+
+### Changed
+
+- Desktop profiles without an OS (`chrome`, `firefox`, `opera`, `brave`) take
+  the system koon runs on: Windows on Windows, Linux on Linux and macOS.
+  Before, they were always Windows. Add `-windows` to keep the old profile.
+  `edge` stays Windows, as Edge has no Linux profile.
+- `chrome` without a version is the release Google's updater installs (now
+  158), not the newest one koon knows, so it matches what most users run.
+- Chrome and Firefox clients move from HTTP/2 to HTTP/3 once a site offers it,
+  as the browsers do. Suggested in
+  [#16](https://github.com/scrape-hub/koon/pull/16).
+- A 0-RTT request the server answers with 425 is sent again after the
+  handshake. Suggested in [#16](https://github.com/scrape-hub/koon/pull/16).
+- BoringSSL of Chrome 158 (October 2026) instead of November 2025. Fingerprints
+  are unchanged.
+- HTTP/2 fixes of http2 0.5.20 and h2 up to November 2026, among them a request
+  that hung after a stream reset and window lost to padding and cancelled
+  streams.
+- Chrome 157 and 158, Edge 158 and Brave on Chromium 157 report the full
+  versions of their latest releases.
+- Rust: DNS-over-HTTPS is always built in, the `doh` feature of koon-core no
+  longer does anything.
+- `blocked_by` names Cloudflare's block page (error 1020, "Attention Required!
+  | Cloudflare") `cloudflare` instead of `block-page`.
+- `retries` treat a request with an `Idempotency-Key` or `X-Idempotency-Key`
+  header like a GET and repeat it even if the server may already have it.
+- Chrome and Edge on Windows and Chrome on Linux send the device client hints
+  of a 1920x1080 display at 100 % scaling: pixel ratio 1 and the viewport of a
+  new default window (Chrome 929x917 on Windows and 913x887 on Linux, Edge
+  921x920), and 32 GB of device memory on Linux too.
+
+### Fixed
+
+- The file `saveSessionToFile` writes (cookies and TLS session secrets) is
+  readable by its owner only on Linux and macOS.
+- A cookie can no longer set `Domain` to a top-level name that is not on the
+  public suffix list (`Domain=corp` from `a.corp`); a Domain equal to the host
+  still gives a host-only cookie.
+- User name and password in a URL are no longer sent to an HTTP proxy.
+- The MITM proxy compares the proxy password in constant time and refuses to
+  start without a home directory unless `ca_dir` names where to keep its CA.
+- The MITM proxy's error for a listen address that is not loopback is one line;
+  it had two line breaks with runs of spaces.
+- Python: a body shorter than its Content-Length no longer reads past the data
+  that arrived.
+- Python and R: a request that was retried had only the rest of the first
+  attempt's timeout left for its body. The body now gets the timeout from when
+  its head arrived, and a timeout while reading it reports phase `body`.
+- A lost DNS packet or a SERVFAIL answer to an HTTPS record lookup is no longer
+  remembered for five minutes as "no record".
+- Python: errors of async requests are turned into exceptions without waiting
+  for the GIL on a worker thread.
+- A request on a dead pooled HTTP/1.1 connection that is tried again on another
+  one no longer reports a timeout as sent.
+- Python adapters: a timeout while connecting raises `ConnectTimeout` in httpx
+  and in requests, not `ReadTimeout`.
+- Python: a chunked body is no longer allocated by its Content-Length.
+- The `CookieParams` documentation said `sameSite` defaults to `Lax`; without
+  one the attribute is unspecified.
+- A request to an origin whose HTTP/3 handshake is already under way waits for
+  that handshake instead of starting a second one, as Chrome does.
+- A body with more than five Content-Encoding codings is passed on as it came,
+  like curl does. Each coding set up its decoder before the body arrived, so a
+  server could use up the memory with one long header.
+- `blocked_by` no longer flags a successful answer other than HTML because its
+  data quotes a marker, such as a JSON record that mentions `cf_chl_opt` or a
+  script of the bot protection itself
+  ([#17](https://github.com/scrape-hub/koon/issues/17)). DataDome's JSON that
+  points to its captcha still counts, and DataDome's challenges are also
+  recognised by their `x-dd-b` header, as DataDome's own script does.
+- CORS preflights carry no cookies and store none. Firefox and Safari profiles
+  sent the jar's cookies, every profile stored the response's.
+- An Alt-Svc header without HTTP/3 withdraws an earlier HTTP/3 offer (RFC 7838).
+- A failed direct HTTP/3 connection that falls back to HTTP/1.1 counts toward
+  the six connections per origin.
+- After an address fails, the next one is tried at once (RFC 8305).
+- `blocked_by` recognises eBay's Akamai error page and the verification pages
+  of Ticketmaster, Shopify and Friendly Captcha's Friendly Guard (heise.de,
+  `javascript`). It no longer flags pages that only mention
+  `bm-verify`, small pages with a hidden form but no script, 202 HTML answers
+  without a script, or pages with Imperva's `_Incapsula_Resource` script.
+- Requests with `Sec-Fetch-Dest: iframe` no longer send `Sec-Fetch-User`.
+- Firefox profiles send a caller's `Pragma` and `Cache-Control` on navigations
+  where Firefox does.
+- Node and R: `setCookies()` and `set_cookies()` reject a `partitionKey` of the
+  wrong type also when `partitionKeyOpaque` is set, as Python does.
+
 ## [2.2.0] - 2026-11-14
 
 ### Added

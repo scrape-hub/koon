@@ -169,7 +169,6 @@ fn h2_connection_failed(e: &http2::Error) -> bool {
     e.is_io() || e.is_go_away()
 }
 
-#[allow(clippy::cast_possible_truncation)]
 fn request_priority(
     scheme: HeadersPriority,
     headers: &[(String, String)],
@@ -221,7 +220,6 @@ fn priority_urgency(value: &str) -> Option<u8> {
     })
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn chromium_weight(urgency: u8) -> u16 {
     const STEPS: f32 = 255.9 / 7.0;
     (STEPS * (7.0 - f32::from(urgency.min(7)))) as u16 + 1
@@ -251,7 +249,6 @@ struct H2Shared {
 const NO_PING: u64 = u64::MAX;
 
 impl H2Shared {
-    #[allow(clippy::cast_possible_truncation)]
     fn now_us(&self) -> u64 {
         self.start.elapsed().as_micros() as u64
     }
@@ -269,7 +266,6 @@ impl H2Shared {
         self.last_read_us.load(Ordering::Relaxed) > sent_us
     }
 
-    #[allow(clippy::cast_possible_truncation)]
     fn preface_ping(&self, idle: Duration) -> Option<(u64, [u8; 8])> {
         let sent = self.ping_sent_us.load(Ordering::Relaxed);
         if sent != NO_PING && !self.read_since(sent) {
@@ -429,6 +425,7 @@ impl super::Client {
             method,
             uri,
             headers,
+            early_hints,
         } = ctx;
         let failed = |e: http2::Error, sent: bool| {
             let connection_failed = h2_connection_failed(&e);
@@ -492,6 +489,15 @@ impl super::Client {
             upload = Some(Upload::spawn(pipe_h2(send_stream, stream, length)));
         }
 
+        let mut response = response;
+        let response = std::future::poll_fn(move |cx| {
+            while let std::task::Poll::Ready(Some(Ok(interim))) = response.poll_informational(cx) {
+                if let (103, Some(sink)) = (interim.status().as_u16(), early_hints) {
+                    sink(response_headers(interim.headers()), false);
+                }
+            }
+            std::pin::Pin::new(&mut response).poll(cx)
+        });
         let response = with_upload(response, &mut upload)
             .await
             .map_err(|e| match e {
@@ -528,6 +534,7 @@ impl super::Client {
             connection_reused: reused,
             bytes_sent,
             head_bytes,
+            head_at: std::time::Instant::now(),
             body,
         })
     }

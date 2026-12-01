@@ -53,7 +53,7 @@ impl BoundaryStyle {
                 let mut bytes: [u8; 16] = rng.random();
                 bytes[6] = (bytes[6] & 0x0f) | 0x40;
                 bytes[8] = (bytes[8] & 0x3f) | 0x80;
-                let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                let hex = crate::util::hex(&bytes);
                 format!(
                     "{}-{}-{}-{}-{}",
                     &hex[..8],

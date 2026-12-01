@@ -48,6 +48,11 @@ fn koon_err(code: &str, message: impl std::fmt::Display) -> PyErr {
 /// request's transport failure, its `phase`. A hook's error is the
 /// exception the hook raised (see [`call_hook`]).
 fn to_koon_err(e: koon_core::Error) -> PyErr {
+    Python::attach(|py| to_koon_err_in(py, e))
+}
+
+/// [`to_koon_err`] where the GIL is held already.
+fn to_koon_err_in(py: Python<'_>, e: koon_core::Error) -> PyErr {
     let phase = e.phase();
     match e.into_kind() {
         koon_core::Error::Hook(inner) => match inner.downcast::<PyErr>() {
@@ -57,9 +62,37 @@ fn to_koon_err(e: koon_core::Error) -> PyErr {
         e => {
             let err = koon_err(e.code(), e);
             if let Some(phase) = phase {
-                let _ = Python::attach(|py| err.value(py).setattr("phase", phase.as_str()));
+                let _ = err.value(py).setattr("phase", phase.as_str());
             }
             err
+        }
+    }
+}
+
+/// A failure of an awaitable's task: a core error stays one until the GIL
+/// is held anyway, where it becomes its exception.
+enum Failure {
+    Core(koon_core::Error),
+    Py(PyErr),
+}
+
+impl From<koon_core::Error> for Failure {
+    fn from(e: koon_core::Error) -> Self {
+        Self::Core(e)
+    }
+}
+
+impl From<PyErr> for Failure {
+    fn from(e: PyErr) -> Self {
+        Self::Py(e)
+    }
+}
+
+impl Failure {
+    fn into_pyerr(self, py: Python<'_>) -> PyErr {
+        match self {
+            Self::Core(e) => to_koon_err_in(py, e),
+            Self::Py(e) => e,
         }
     }
 }
@@ -230,20 +263,18 @@ struct CdpPartitionKey {
 
 impl From<CookieDict> for CookieParams {
     fn from(c: CookieDict) -> Self {
-        let partition_key = if c.partition_key_opaque == Some(true) {
-            Some(PartitionKey::Opaque)
-        } else {
-            c.partition_key.map(|key| {
-                let (top_level_site, cross_site_ancestor) = match key {
-                    PartitionKeyArg::Site(site) => (site, c.cr_has_cross_site_ancestor),
-                    PartitionKeyArg::Cdp(key) => (key.top_level_site, key.has_cross_site_ancestor),
-                };
-                PartitionKey::Site {
-                    top_level_site,
-                    cross_site_ancestor: cross_site_ancestor.unwrap_or(false),
-                }
-            })
+        let (top_level_site, cross_site_ancestor) = match c.partition_key {
+            None => (None, c.cr_has_cross_site_ancestor),
+            Some(PartitionKeyArg::Site(site)) => (Some(site), c.cr_has_cross_site_ancestor),
+            Some(PartitionKeyArg::Cdp(key)) => {
+                (Some(key.top_level_site), key.has_cross_site_ancestor)
+            }
         };
+        let partition_key = PartitionKey::from_export(
+            top_level_site,
+            cross_site_ancestor,
+            c.partition_key_opaque == Some(true),
+        );
         Self {
             name: c.name,
             value: c.value,
@@ -288,10 +319,11 @@ impl From<CookieParams> for ExportedCookie {
             secure: c.secure,
             same_site: c.same_site,
             host_only: c.host_only,
-            partition_key: c.partition_key.and_then(|key| match key {
-                PartitionKey::Site { top_level_site, .. } => Some(top_level_site),
-                PartitionKey::Opaque => None,
-            }),
+            partition_key: c
+                .partition_key
+                .as_ref()
+                .and_then(PartitionKey::top_level_site)
+                .map(String::from),
         }
     }
 }
@@ -474,6 +506,134 @@ where
     }
 }
 
+/// Results on their way to one event loop, set on its thread in batches: one
+/// `call_soon_threadsafe` wakes the loop for every result that came in
+/// meanwhile, where `pyo3-async-runtimes` wakes it and waits for the GIL
+/// once per result (500 requests at once spent a quarter of their CPU there).
+type Delivery = Box<dyn for<'py> FnOnce(Python<'py>) + Send>;
+
+#[pyclass(frozen)]
+struct Deliveries {
+    queue: std::sync::Mutex<Vec<Delivery>>,
+}
+
+#[pymethods]
+impl Deliveries {
+    /// Set every result that has come in (on the loop's thread).
+    fn __call__(&self, py: Python<'_>) {
+        let ready = std::mem::take(&mut *self.queue.lock().unwrap_or_else(|e| e.into_inner()));
+        for delivery in ready {
+            delivery(py);
+        }
+    }
+}
+
+/// Aborts the task behind an awaitable that Python cancelled.
+#[pyclass(frozen)]
+struct AbortOnCancel(tokio::task::AbortHandle);
+
+#[pymethods]
+impl AbortOnCancel {
+    fn __call__(&self, future: &Bound<'_, PyAny>) -> PyResult<()> {
+        if future.call_method0("cancelled")?.is_truthy()? {
+            self.0.abort();
+        }
+        Ok(())
+    }
+}
+
+/// `fut` as an awaitable of the running event loop, its result set on the
+/// loop's thread through [`Deliveries`]; on a loop that takes no attribute
+/// (uvloop) through `pyo3-async-runtimes` as before.
+fn awaitable<F, T>(py: Python<'_>, fut: F) -> PyResult<Bound<'_, PyAny>>
+where
+    F: Future<Output = PyResult<T>> + Send + 'static,
+    T: for<'py> IntoPyObject<'py> + Send + 'static,
+{
+    awaitable_with(py, fut)
+}
+
+/// [`awaitable`] for a future whose error is a core error or a [`Failure`],
+/// which becomes an exception on the loop's thread.
+fn awaitable_with<F, T, E>(py: Python<'_>, fut: F) -> PyResult<Bound<'_, PyAny>>
+where
+    F: Future<Output = Result<T, E>> + Send + 'static,
+    T: for<'py> IntoPyObject<'py> + Send + 'static,
+    E: Into<Failure> + Send + 'static,
+{
+    static GET_RUNNING_LOOP: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let event_loop = GET_RUNNING_LOOP
+        .get_or_try_init(py, || {
+            py.import("asyncio")?
+                .getattr("get_running_loop")
+                .map(Bound::unbind)
+        })?
+        .bind(py)
+        .call0()?;
+    let deliveries = match event_loop.getattr("_koon_deliveries") {
+        Ok(found) => found.cast_into::<Deliveries>()?.unbind(),
+        Err(_) => {
+            let created = Py::new(
+                py,
+                Deliveries {
+                    queue: std::sync::Mutex::new(Vec::new()),
+                },
+            )?;
+            if event_loop.setattr("_koon_deliveries", &created).is_err() {
+                return pyo3_async_runtimes::tokio::future_into_py(py, async move {
+                    fut.await
+                        .map_err(|e| Python::attach(|py| Into::<Failure>::into(e).into_pyerr(py)))
+                });
+            }
+            created
+        }
+    };
+    let future = event_loop.call_method0("create_future")?;
+    let result_future = future.clone().unbind();
+    let wake_loop = event_loop.unbind();
+    let task = pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
+        let result = fut.await.map_err(Into::<Failure>::into);
+        let delivery: Delivery = Box::new(move |py| {
+            let future = result_future.bind(py);
+            if future
+                .call_method0("done")
+                .and_then(|done| done.is_truthy())
+                .unwrap_or(true)
+            {
+                return;
+            }
+            let outcome = match result {
+                Ok(value) => value.into_py_any(py),
+                Err(failure) => Err(failure.into_pyerr(py)),
+            };
+            let _ = match outcome {
+                Ok(value) => future.call_method1("set_result", (value,)),
+                Err(error) => future.call_method1("set_exception", (error.value(py),)),
+            };
+        });
+        let wake = {
+            let queue = &deliveries.get().queue;
+            let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+            queue.push(delivery);
+            queue.len() == 1
+        };
+        if wake {
+            tokio::task::spawn_blocking(move || {
+                Python::attach(|py| {
+                    let _ = wake_loop
+                        .bind(py)
+                        .call_method1("call_soon_threadsafe", (deliveries.bind(py),));
+                });
+            });
+        }
+    });
+    future.call_method1(
+        "add_done_callback",
+        (Py::new(py, AbortOnCancel(task.abort_handle()))?,),
+    )?;
+    Ok(future)
+}
+
 /// Run a core operation: blocking for `KoonSync`, as an awaitable for
 /// `Koon`. The result is converted to Python once, under the GIL
 /// pyo3-async-runtimes takes to complete the awaitable.
@@ -485,11 +645,7 @@ where
     if blocking {
         block_on(py, fut)?.map_err(to_koon_err)?.into_py_any(py)
     } else {
-        pyo3_async_runtimes::tokio::future_into_py(
-            py,
-            async move { fut.await.map_err(to_koon_err) },
-        )
-        .map(Bound::unbind)
+        awaitable_with(py, fut).map(Bound::unbind)
     }
 }
 
@@ -676,11 +832,15 @@ impl NativeClient {
             });
         }
         run(py, mode == Mode::Block, async move {
-            let resp = match form {
-                Some(form) => client.post_multipart(&url, form, options).await?,
-                None => client.send(method, &url, body, options).await?,
-            };
-            Ok(Response(resp))
+            if let Some(form) = form {
+                return Ok(Received::Buffered(Response(
+                    client.post_multipart(&url, form, options).await?,
+                )));
+            }
+            let head = method.as_str() == "HEAD";
+            let mut response = client.send_streaming(method, &url, body, options).await?;
+            let body = read_body(&mut response, head).await?;
+            Ok(Received::Streamed(response, body))
         })
     }
 
@@ -729,11 +889,10 @@ impl<'py> IntoPyObject<'py> for Response {
 
     fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
         let r = self.0;
-        let blocked_by = r.blocked_by();
         Bound::new(
             py,
             KoonResponse {
-                blocked_by,
+                blocked_by: std::sync::OnceLock::new(),
                 status: r.status,
                 headers: HeaderList::new(r.headers),
                 body: PyBytes::new(py, &r.body).unbind(),
@@ -741,6 +900,116 @@ impl<'py> IntoPyObject<'py> for Response {
                 url: r.url,
                 bytes_sent: r.bytes_sent,
                 bytes_received: r.bytes_received,
+                tls_resumed: r.tls_resumed,
+                connection_reused: r.connection_reused,
+                remote_address: r.remote_address,
+                request_headers: HeaderList::new(r.request_headers),
+                text: PyOnceLock::new(),
+            },
+        )
+    }
+}
+
+/// A body read by the binding: in a `bytes` object already, or in a buffer.
+enum BodyRead {
+    Bytes(Py<PyBytes>),
+    /// A `bytes` object of which only the first bytes arrived.
+    Partial(Py<PyBytes>, usize),
+    Buffer(Vec<u8>),
+}
+
+/// The body of `response`, decoded; one that
+/// [`direct_body_len`](koon_core::StreamingResponse::direct_body_len) accepts
+/// goes into a `bytes` object of that size as it arrives, so a large body is
+/// not held twice.
+async fn read_body(
+    response: &mut koon_core::StreamingResponse,
+    head: bool,
+) -> Result<BodyRead, koon_core::Error> {
+    let Some(len) = response.direct_body_len(head) else {
+        return response.collect_decoded().await.map(BodyRead::Buffer);
+    };
+    let (bytes, start) = tokio::task::spawn_blocking(move || {
+        Python::attach(|py| -> PyResult<(Py<PyBytes>, usize)> {
+            let raw = unsafe {
+                pyo3::ffi::PyBytes_FromStringAndSize(std::ptr::null(), len as pyo3::ffi::Py_ssize_t)
+            };
+            let bytes = unsafe { Bound::from_owned_ptr_or_err(py, raw)? }
+                .cast_into::<PyBytes>()?
+                .unbind();
+            let start = unsafe { pyo3::ffi::PyBytes_AsString(raw) } as usize;
+            Ok((bytes, start))
+        })
+    })
+    .await
+    .map_err(|e| koon_core::Error::Io(std::io::Error::other(e)))?
+    .map_err(|e| koon_core::Error::Io(std::io::Error::other(e.to_string())))?;
+    let mut filled = 0;
+    while let Some(chunk) = response.next_chunk_by_deadline().await {
+        let chunk = chunk?;
+        if filled + chunk.len() > len {
+            return Err(koon_core::Error::Io(std::io::Error::other(
+                "the body is longer than its Content-Length",
+            )));
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                chunk.as_ptr(),
+                (start as *mut u8).add(filled),
+                chunk.len(),
+            );
+        }
+        filled += chunk.len();
+    }
+    if filled == len {
+        return Ok(BodyRead::Bytes(bytes));
+    }
+    Ok(BodyRead::Partial(bytes, filled))
+}
+
+/// A response on its way to Python: buffered by the core (multipart forms),
+/// or with the body the binding read.
+enum Received {
+    Buffered(Response),
+    Streamed(koon_core::StreamingResponse, BodyRead),
+}
+
+impl<'py> IntoPyObject<'py> for Received {
+    type Target = KoonResponse;
+    type Output = Bound<'py, KoonResponse>;
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
+        let (r, body) = match self {
+            Self::Buffered(response) => return response.into_pyobject(py),
+            Self::Streamed(r, body) => (r, body),
+        };
+        let body = match body {
+            BodyRead::Bytes(bytes) => bytes,
+            BodyRead::Partial(bytes, len) => {
+                let filled = unsafe {
+                    std::slice::from_raw_parts(
+                        pyo3::ffi::PyBytes_AsString(bytes.as_ptr()).cast::<u8>(),
+                        len,
+                    )
+                };
+                PyBytes::new(py, filled).unbind()
+            }
+            BodyRead::Buffer(buffer) => PyBytes::new(py, &buffer).unbind(),
+        };
+        let bytes_sent = r.bytes_sent();
+        let bytes_received = r.bytes_received();
+        Bound::new(
+            py,
+            KoonResponse {
+                blocked_by: std::sync::OnceLock::new(),
+                status: r.status,
+                headers: HeaderList::new(r.headers),
+                body,
+                version: r.version,
+                url: r.url,
+                bytes_sent,
+                bytes_received,
                 tls_resumed: r.tls_resumed,
                 connection_reused: r.connection_reused,
                 remote_address: r.remote_address,
@@ -775,10 +1044,7 @@ impl HeaderList {
 
     /// The value of the first header named `name`, ignoring ASCII case.
     fn value(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+        koon_core::header_value(&self.headers, name)
     }
 }
 
@@ -813,10 +1079,8 @@ struct KoonResponse {
     /// Remote IP address of the peer (the proxy when one is used).
     #[pyo3(get)]
     remote_address: Option<String>,
-    /// The bot protection that answered instead of the page, or None for
-    /// the page itself. A plain error status gives None.
-    #[pyo3(get)]
-    blocked_by: Option<&'static str>,
+    /// Worked out on first access (see `blocked_by()`).
+    blocked_by: std::sync::OnceLock<Option<&'static str>>,
     request_headers: HeaderList,
     text: PyOnceLock<Py<PyString>>,
 }
@@ -835,6 +1099,20 @@ impl KoonResponse {
     #[getter]
     fn request_headers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         self.request_headers.get(py)
+    }
+
+    /// The bot protection that answered instead of the page, or None for
+    /// the page itself. A plain error status gives None.
+    #[getter]
+    fn blocked_by(&self, py: Python<'_>) -> Option<&'static str> {
+        *self.blocked_by.get_or_init(|| {
+            koon_core::blocked_by(
+                self.status,
+                &self.headers.headers,
+                self.body.bind(py).as_bytes(),
+                &self.url,
+            )
+        })
     }
 
     /// Alias for `status` (compatibility with requests/httpx conventions).
@@ -927,11 +1205,11 @@ struct StreamingBase {
 
 /// Reading the body after `collect()` or `close()`: the core's `BODY_ERROR`,
 /// as in the Node binding.
-fn stream_consumed() -> PyErr {
-    to_koon_err(koon_core::Error::Body(
+fn stream_consumed() -> koon_core::Error {
+    koon_core::Error::Body(
         "the response body was already read by collect() or closed".into(),
         None,
-    ))
+    )
 }
 
 /// A core streaming response on its way to Python, as the class the mode
@@ -977,7 +1255,9 @@ impl StreamingBase {
 
     /// Read the next chunk (`None` at the end of the body). `close()` ends
     /// a pending read with `BODY_ERROR` and drops the body.
-    fn read_chunk(&self) -> impl Future<Output = PyResult<Option<Vec<u8>>>> + Send + 'static {
+    fn read_chunk(
+        &self,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, Failure>> + Send + 'static {
         let (stream, received) = (self.stream.clone(), self.received.clone());
         let mut closed = self.closed.subscribe();
         async move {
@@ -991,9 +1271,9 @@ impl StreamingBase {
             };
             let Some(chunk) = read else {
                 guard.take();
-                return Err(stream_consumed());
+                return Err(stream_consumed().into());
             };
-            let chunk = chunk.transpose().map_err(to_koon_err)?;
+            let chunk = chunk.transpose()?;
             if let Some(resp) = guard.as_ref() {
                 received.store(resp.bytes_received(), Ordering::Relaxed);
             }
@@ -1002,17 +1282,17 @@ impl StreamingBase {
     }
 
     /// Read the rest of the body; consumes the stream.
-    fn collect_body(&self) -> impl Future<Output = PyResult<Vec<u8>>> + Send + 'static {
+    fn collect_body(&self) -> impl Future<Output = Result<Vec<u8>, Failure>> + Send + 'static {
         let (stream, received) = (self.stream.clone(), self.received.clone());
         let mut closed = self.closed.subscribe();
         async move {
             let mut resp = stream.lock().await.take().ok_or_else(stream_consumed)?;
             let body = tokio::select! {
                 body = resp.collect_body() => body,
-                _ = closed.wait_for(|closed| *closed) => return Err(stream_consumed()),
+                _ = closed.wait_for(|closed| *closed) => return Err(stream_consumed().into()),
             };
             received.store(resp.bytes_received(), Ordering::Relaxed);
-            body.map_err(to_koon_err)
+            Ok(body?)
         }
     }
 
@@ -1071,7 +1351,9 @@ impl StreamingBase {
                 None,
             ))
         })?;
-        let resp = guard.as_mut().ok_or_else(stream_consumed)?;
+        let resp = guard
+            .as_mut()
+            .ok_or_else(|| to_koon_err(stream_consumed()))?;
         Ok(resp.decode_content())
     }
 
@@ -1107,13 +1389,13 @@ impl KoonStreamingResponse {
     /// Get the next body chunk. Returns None when the body is complete.
     fn next_chunk<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         let read = slf.as_super().get().read_chunk();
-        pyo3_async_runtimes::tokio::future_into_py(slf.py(), read)
+        awaitable_with(slf.py(), read)
     }
 
     /// Collect the remaining body into bytes. Consumes the stream.
     fn collect<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         let body = slf.as_super().get().collect_body();
-        pyo3_async_runtimes::tokio::future_into_py(slf.py(), body)
+        awaitable_with(slf.py(), body)
     }
 
     /// Support async iteration: `async for chunk in resp:`
@@ -1124,22 +1406,22 @@ impl KoonStreamingResponse {
     /// Async iterator next: the next chunk, or `StopAsyncIteration`.
     fn __anext__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         let chunk = slf.as_super().get().read_chunk();
-        pyo3_async_runtimes::tokio::future_into_py(slf.py(), async move {
+        awaitable_with(slf.py(), async move {
             chunk
                 .await?
-                .ok_or_else(|| PyStopAsyncIteration::new_err("end of stream"))
+                .ok_or_else(|| Failure::Py(PyStopAsyncIteration::new_err("end of stream")))
         })
     }
 
     /// `close()` as a coroutine, as `contextlib.aclosing()` calls it.
     fn aclose<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         slf.as_super().get().close_stream();
-        pyo3_async_runtimes::tokio::future_into_py(slf.py(), async { Ok(()) })
+        awaitable(slf.py(), async { Ok(()) })
     }
 
     /// Support `async with`: returns the response.
     fn __aenter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { Ok(slf) })
+        awaitable(py, async move { Ok(slf) })
     }
 
     /// Support `async with`: closes the response (`close()`) on exit.
@@ -1151,7 +1433,7 @@ impl KoonStreamingResponse {
         _exc_tb: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         slf.as_super().get().close_stream();
-        pyo3_async_runtimes::tokio::future_into_py(slf.py(), async { Ok(false) })
+        awaitable(slf.py(), async { Ok(false) })
     }
 }
 
@@ -1166,13 +1448,15 @@ impl KoonSyncStreamingResponse {
     /// when the body is complete.
     fn next_chunk(slf: &Bound<'_, Self>) -> PyResult<Option<Vec<u8>>> {
         let read = slf.as_super().get().read_chunk();
-        block_on(slf.py(), read)?
+        let py = slf.py();
+        block_on(py, read)?.map_err(|e| e.into_pyerr(py))
     }
 
     /// Collect the remaining body into bytes, blocking. Consumes the stream.
     fn collect(slf: &Bound<'_, Self>) -> PyResult<Vec<u8>> {
         let body = slf.as_super().get().collect_body();
-        block_on(slf.py(), body)?
+        let py = slf.py();
+        block_on(py, body)?.map_err(|e| e.into_pyerr(py))
     }
 
     /// Support iteration: `for chunk in resp:`
@@ -1226,7 +1510,7 @@ impl KoonWebSocket {
     /// Send a text (str) or binary (bytes) message.
     fn send<'py>(&self, py: Python<'py>, data: Payload) -> PyResult<Bound<'py, PyAny>> {
         let ws = self.ws.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        awaitable(py, async move {
             match data {
                 Payload::Text(text) => ws.send_text(&text).await,
                 Payload::Bytes(bytes) => ws.send_binary(&bytes).await,
@@ -1239,7 +1523,7 @@ impl KoonWebSocket {
     /// once the connection is closed.
     fn receive<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let ws = self.ws.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        awaitable(py, async move {
             let message = ws.receive().await.map_err(to_koon_err)?;
             Ok(message.map(|message| match message {
                 WsMessage::Text(text) => WsFrame {
@@ -1264,14 +1548,14 @@ impl KoonWebSocket {
     ) -> PyResult<Bound<'py, PyAny>> {
         let code = code.map(|c| whole_number::<u16>("code", c)).transpose()?;
         let ws = self.ws.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        awaitable(py, async move {
             ws.close(code, reason).await.map_err(to_koon_err)
         })
     }
 
     /// Support `async with`: returns self.
     fn __aenter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { Ok(slf) })
+        awaitable(py, async move { Ok(slf) })
     }
 
     /// Support `async with`: closes the connection on exit.
@@ -1284,7 +1568,7 @@ impl KoonWebSocket {
         _exc_tb: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let ws = self.ws.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        awaitable(py, async move {
             let _ = ws.close(Some(1000), Some("closing".to_string())).await;
             Ok(false)
         })
@@ -1393,7 +1677,7 @@ impl KoonProxy {
         let config = read_options(Scope::Proxy, options)?
             .proxy_config()
             .map_err(to_koon_err)?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        awaitable(py, async move {
             let server = ProxyServer::start(config).await.map_err(to_koon_err)?;
             let proxy = Self {
                 port: server.port(),
@@ -1422,7 +1706,7 @@ impl KoonProxy {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|running| !Arc::ptr_eq(running, &server));
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        awaitable(py, async move {
             let server = server.lock().await.take();
             if let Some(server) = server {
                 server.shutdown();
@@ -1475,6 +1759,12 @@ fn _blocked_by(
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    runtime
+        .worker_threads(1)
+        .max_blocking_threads(8)
+        .enable_all();
+    pyo3_async_runtimes::tokio::init(runtime);
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(browsers, m)?)?;
     m.add_function(wrap_pyfunction!(_verify, m)?)?;

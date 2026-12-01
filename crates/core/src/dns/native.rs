@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use hickory_proto::op::{Message, MessageType};
+use hickory_proto::op::{Message, MessageType, ResponseCode};
 use hickory_proto::rr::RecordType;
 use hickory_proto::serialize::binary::BinDecodable;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -47,14 +47,20 @@ impl NativeHttpsResolver {
     }
 
     /// Query the HTTPS DNS record for `hostname` (the ServiceMode answer with the lowest
-    /// SvcPriority); `Ok(None)` when the system's nameserver could not be found, did not answer in
-    /// time, or answered without a usable record: the caller falls back to Alt-Svc, same as a
-    /// browser without this capability.
+    /// SvcPriority); `Ok(None)` when the system's nameserver could not be found or answered
+    /// without a usable record: the caller falls back to Alt-Svc, same as a browser without this
+    /// capability.
     ///
     /// # Errors
-    /// [`Error::Dns`] if the query cannot be built or the response cannot be parsed.
+    /// [`Error::Dns`] if the query cannot be built, the nameserver does not answer in time or
+    /// answers with an error code, or the response cannot be parsed; such a failure is not
+    /// cached.
     pub async fn query_https_record(&self, hostname: &str) -> Result<Option<HttpsRecord>, Error> {
         super::first_https_record(|| self.query_https_records(hostname)).await
+    }
+
+    pub(crate) fn cached_https_records(&self, hostname: &str) -> Option<Vec<HttpsRecord>> {
+        self.https_cache.get(hostname)
     }
 
     pub(crate) async fn query_https_records(
@@ -75,19 +81,23 @@ impl NativeHttpsResolver {
         let wire = build_dns_wire(&fqdn, RecordType::HTTPS)?;
         let msg = tokio::time::timeout(QUERY_TIMEOUT, query_udp(server, &wire))
             .await
-            .ok()
-            .and_then(Result::ok);
-        let msg = match msg {
-            Some(msg) if msg.truncated() => {
-                tokio::time::timeout(TCP_QUERY_TIMEOUT, query_tcp(server, &wire))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .or(Some(msg))
-            }
-            other => other,
+            .map_err(|_| Error::Dns(format!("no DNS answer from {server} in time"), None))??;
+        let msg = if msg.truncated() {
+            tokio::time::timeout(TCP_QUERY_TIMEOUT, query_tcp(server, &wire))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(msg)
+        } else {
+            msg
         };
-        Ok(msg.map(|msg| parse_https_answers(&msg)).unwrap_or_default())
+        match msg.response_code() {
+            ResponseCode::NoError | ResponseCode::NXDomain => Ok(parse_https_answers(&msg)),
+            code => Err(Error::Dns(
+                format!("{server} answered {hostname} with {code}"),
+                None,
+            )),
+        }
     }
 
     async fn nameserver(&self) -> Option<SocketAddr> {

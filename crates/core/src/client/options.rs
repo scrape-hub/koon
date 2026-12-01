@@ -1,7 +1,6 @@
 use std::net::IpAddr;
 
 use super::{Client, ClientBuilder, IpVersion};
-#[cfg(feature = "doh")]
 use crate::dns::{DohConfig, DohResolver};
 use crate::error::Error;
 use crate::profile::{BrowserProfile, ServerPadding};
@@ -29,14 +28,18 @@ pub struct ConnectionOptions {
     /// Whether TLS sessions are resumed.
     pub session_resumption: bool,
     /// DNS-over-HTTPS provider.
-    #[cfg(feature = "doh")]
     pub doh: Option<DohConfig>,
     /// Local address outgoing connections are bound to.
     pub local_address: Option<IpAddr>,
     /// Automatic retries on transport errors.
     pub retries: u32,
+    /// Resend a non-idempotent request a reused HTTP/1.1 connection dropped (see
+    /// [`ClientBuilder::resend_posts`]).
+    pub resend_posts: bool,
     /// Locale for the Accept-Language header (e.g. `"de-DE"`).
     pub locale: Option<String>,
+    /// Looks up the exit IP's country (see [`ClientBuilder::geoip`]).
+    pub geoip: bool,
     /// Restricts origin addresses to one IP version.
     pub ip_version: Option<IpVersion>,
     /// `host:port:addr[,addr...]` entries, curl's `--resolve` format.
@@ -62,11 +65,12 @@ impl Default for ConnectionOptions {
             ignore_proxy_tls_errors: false,
             proxy_headers: Vec::new(),
             session_resumption: true,
-            #[cfg(feature = "doh")]
             doh: None,
             local_address: None,
             retries: 0,
+            resend_posts: true,
             locale: None,
+            geoip: false,
             ip_version: None,
             resolve: Vec::new(),
             max_response_body: super::DEFAULT_MAX_RESPONSE_BODY,
@@ -89,9 +93,11 @@ impl ConnectionOptions {
         let mut builder = Client::builder(profile)
             .session_resumption(self.session_resumption)
             .max_retries(self.retries)
+            .resend_posts(self.resend_posts)
             .proxy_headers(self.proxy_headers)
             .danger_accept_invalid_proxy_certs(self.ignore_proxy_tls_errors)
-            .max_response_body(self.max_response_body);
+            .max_response_body(self.max_response_body)
+            .geoip(self.geoip);
 
         if let Some(pem) = &self.proxy_ca_certs {
             builder = builder.proxy_ca_certs(pem)?;
@@ -102,7 +108,6 @@ impl ConnectionOptions {
         } else if let Some(proxy) = &self.proxy {
             builder = builder.proxy(proxy)?;
         }
-        #[cfg(feature = "doh")]
         if let Some(config) = self.doh {
             builder = builder.doh(DohResolver::new(config)?);
         }

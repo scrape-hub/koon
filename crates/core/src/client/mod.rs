@@ -3,17 +3,21 @@ mod blink_header_map;
 mod blocked;
 pub(crate) mod body;
 mod cf_header_dict;
+mod challenge;
 pub(crate) mod client_hints;
 mod connection;
 mod cookies;
+mod early_hints;
 mod execute;
+mod geoip;
 mod h1;
 mod h2;
 mod h3;
 pub(crate) mod headers;
 mod options;
+pub(crate) mod partition;
 pub(crate) mod request_body;
-mod response;
+pub(crate) mod response;
 mod ws;
 
 pub use blocked::blocked_by;
@@ -81,7 +85,6 @@ use btls::x509::X509;
 use http::Method;
 
 use crate::cookie::CookieJar;
-#[cfg(feature = "doh")]
 use crate::dns::DohResolver;
 use crate::error::Error;
 use crate::multipart::Multipart;
@@ -106,6 +109,10 @@ pub struct ClientBuilder {
     custom_headers: Vec<(String, String)>,
     follow_redirects: bool,
     max_redirects: u32,
+    solve_challenges: bool,
+    solve: bool,
+    early_hints: bool,
+    socks_http3: bool,
     cookie_jar: bool,
     session_resumption: bool,
     local_address: Option<IpAddr>,
@@ -113,15 +120,15 @@ pub struct ClientBuilder {
     on_response: Option<OnResponseHook>,
     on_redirect: Option<OnRedirectHook>,
     max_retries: u32,
+    resend_posts: bool,
     locale: Option<String>,
+    geoip: bool,
     proxy_headers: Vec<(String, String)>,
     proxy_ca_certs: Vec<X509>,
     danger_accept_invalid_proxy_certs: bool,
     ip_version: Option<IpVersion>,
     resolve_overrides: ResolveOverrides,
-    #[cfg(feature = "doh")]
     doh_resolver: Option<DohResolver>,
-    #[cfg(feature = "doh")]
     native_https_resolver: Option<crate::dns::NativeHttpsResolver>,
     max_response_body: u64,
 }
@@ -230,6 +237,10 @@ impl ClientBuilder {
             custom_headers: Vec::new(),
             follow_redirects: true,
             max_redirects: 10,
+            solve_challenges: true,
+            solve: false,
+            early_hints: false,
+            socks_http3: false,
             cookie_jar: true,
             session_resumption: true,
             local_address: None,
@@ -237,15 +248,15 @@ impl ClientBuilder {
             on_response: None,
             on_redirect: None,
             max_retries: 0,
+            resend_posts: true,
             locale: None,
+            geoip: false,
             proxy_headers: Vec::new(),
             proxy_ca_certs: Vec::new(),
             danger_accept_invalid_proxy_certs: false,
             ip_version: None,
             resolve_overrides: HashMap::new(),
-            #[cfg(feature = "doh")]
             doh_resolver: None,
-            #[cfg(feature = "doh")]
             native_https_resolver: None,
             max_response_body: DEFAULT_MAX_RESPONSE_BODY,
         }
@@ -300,6 +311,40 @@ impl ClientBuilder {
     #[must_use]
     pub fn max_redirects(mut self, max: u32) -> Self {
         self.max_redirects = max;
+        self
+    }
+
+    /// Sets whether the client clears the challenge pages bot protection shows instead of a page,
+    /// as the browser does, where that needs no JavaScript engine: Akamai's bm-verify page, whose
+    /// script posts a sum and reloads. Only navigations (GET) of a client with a cookie jar are
+    /// cleared. Default: `true`.
+    #[must_use]
+    pub fn solve_challenges(mut self, solve: bool) -> Self {
+        self.solve_challenges = solve;
+        self
+    }
+
+    /// Sets whether the client loads what a 103 Early Hints response to a navigation over HTTP/2
+    /// or HTTP/3 asks for, as Chromium and Firefox do: it opens the connections of the `preconnect`
+    /// links and fetches the `preload` and `modulepreload` links, in the background, with the
+    /// browser's headers; a later 103 does not fetch them again while they are fresh. Safari
+    /// profiles of macOS 15 (Safari 18) only open one connection per `preconnect` link origin, for
+    /// a 103 over HTTP/2; all other Safari profiles ignore it. Default: `false`.
+    #[must_use]
+    pub fn early_hints(mut self, enabled: bool) -> Self {
+        self.early_hints = enabled;
+        self
+    }
+
+    /// Sets whether a `socks5://` or `socks5h://` proxy carries HTTP/3: an Alt-Svc learned over
+    /// the proxy sends later requests to the origin through the proxy's UDP ASSOCIATE (RFC 1928),
+    /// the host name going to the proxy as it does over TCP; a proxy that refuses UDP is not asked
+    /// again by this client. Its QUIC state is kept per proxy URL. Default: `false`, since many
+    /// proxies relay no UDP, and a proxy whose UDP leaves from another IP than its TCP would
+    /// switch a session's IP between HTTP/2 and HTTP/3.
+    #[must_use]
+    pub fn socks_http3(mut self, enabled: bool) -> Self {
+        self.socks_http3 = enabled;
         self
     }
 
@@ -382,6 +427,19 @@ impl ClientBuilder {
         self
     }
 
+    /// Sets whether a POST (or PATCH or another non-idempotent request) is sent again on another
+    /// connection when a reused HTTP/1.1 connection closes before the response, as Chrome
+    /// (`HttpNetworkTransaction::ShouldResendRequest`) and Firefox (`nsHttpTransaction::Close`) do.
+    /// Usually the server closed the idle connection before the request arrived, but it may have
+    /// handled it. With `false`, such a request fails instead. It is still sent again if its
+    /// upload broke off midway or if it has an `Idempotency-Key` or `X-Idempotency-Key` header.
+    /// Default: `true`.
+    #[must_use]
+    pub fn resend_posts(mut self, enabled: bool) -> Self {
+        self.resend_posts = enabled;
+        self
+    }
+
     /// Sets the Accept-Language header the profile's browser sends for the user's language, a BCP 47
     /// tag such as `"de-AT"`: Chromium browsers the list of the UI locale that language selects
     /// (`de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7` from Chrome, `de,de-DE;q=0.9,en;q=0.8,...` from
@@ -390,6 +448,18 @@ impl ClientBuilder {
     #[must_use]
     pub fn locale(mut self, locale: &str) -> Self {
         self.locale = Some(locale.to_string());
+        self
+    }
+
+    /// Sets whether the client looks up the country and time zone of the IP its requests leave
+    /// from and sends the country's language as Accept-Language (CLDR's likely language, as
+    /// [`locale`](Self::locale) would; a locale given takes priority). The lookup is one request
+    /// to `ipinfo.io`, else `ipwho.is`, through each proxy before its first request (without a
+    /// proxy, from the client's own IP), kept for the client's life; a request whose lookup fails
+    /// fails with [`Error::Proxy`]. Default: `false`, no lookup.
+    #[must_use]
+    pub fn geoip(mut self, enabled: bool) -> Self {
+        self.geoip = enabled;
         self
     }
 
@@ -471,7 +541,6 @@ impl ClientBuilder {
     /// Resolves origins through DNS-over-HTTPS, whose HTTPS records also supply ECH configurations.
     /// Proxies, and origins reached through one, are not resolved with it.
     #[must_use]
-    #[cfg(feature = "doh")]
     pub fn doh(mut self, resolver: DohResolver) -> Self {
         self.doh_resolver = Some(resolver);
         self
@@ -483,7 +552,6 @@ impl ClientBuilder {
     /// system's nameserver: for a sandbox that can't read it, or to pin a test server. Ignored
     /// once [`doh`](Self::doh) is set.
     #[must_use]
-    #[cfg(feature = "doh")]
     pub fn native_https_resolver(mut self, resolver: crate::dns::NativeHttpsResolver) -> Self {
         self.native_https_resolver = Some(resolver);
         self
@@ -546,7 +614,10 @@ impl ClientBuilder {
         };
 
         let pool = Arc::new(browser_pool(headers::Family::of(&self.profile)));
-        Ok(Client {
+        let geoip = (self.geoip && (self.locale.is_none() || self.solve))
+            .then(|| geoip::GeoCache::new(self.locale.is_none()));
+        let inner = ClientInner {
+            geoip,
             profile: self.profile,
             tls_connector,
             proxy: self.proxy,
@@ -555,6 +626,11 @@ impl ClientBuilder {
             custom_headers: self.custom_headers,
             follow_redirects: self.follow_redirects,
             max_redirects: self.max_redirects,
+            solve_challenges: self.solve_challenges,
+            solve: self.solve,
+            early_hints: self.early_hints,
+            socks_http3: self.socks_http3,
+            early_hint_cache: Mutex::default(),
             cookie_jar: jar,
             session_cache,
             local_address: self.local_address,
@@ -562,6 +638,7 @@ impl ClientBuilder {
             on_response: self.on_response,
             on_redirect: self.on_redirect,
             max_retries: self.max_retries,
+            resend_posts: self.resend_posts,
             max_response_body: self.max_response_body,
             proxy_headers: self.proxy_headers,
             proxy_ca_certs: self.proxy_ca_certs,
@@ -569,9 +646,7 @@ impl ClientBuilder {
             proxy_tls: OnceLock::new(),
             ip_version: self.ip_version,
             resolve_overrides: self.resolve_overrides,
-            #[cfg(feature = "doh")]
             doh_resolver: self.doh_resolver.map(Arc::new),
-            #[cfg(feature = "doh")]
             native_https_resolver: self
                 .native_https_resolver
                 .map_or_else(crate::dns::NativeHttpsResolver::shared, Arc::new),
@@ -581,9 +656,13 @@ impl ClientBuilder {
             host_cache: Mutex::default(),
             quic_setup: OnceLock::new(),
             h3_connections: Arc::default(),
+            h3_attempts: Arc::default(),
             total_bytes_sent: AtomicU64::new(0),
             total_bytes_received: Arc::new(AtomicU64::new(0)),
             client_hints: client_hints::ClientHintsState::default(),
+        };
+        Ok(Client {
+            inner: Arc::new(inner),
         })
     }
 }
@@ -594,6 +673,11 @@ impl ClientBuilder {
 /// A client holds a connection pool, a cookie jar and a TLS session cache, as a browser does, so
 /// reuse it across requests. Create one with [`Client::new`] or [`Client::builder`].
 pub struct Client {
+    inner: Arc<ClientInner>,
+}
+
+#[doc(hidden)]
+pub struct ClientInner {
     profile: BrowserProfile,
     tls_connector: SslConnector,
     proxy: Option<ProxyConfig>,
@@ -602,6 +686,12 @@ pub struct Client {
     custom_headers: Vec<(String, String)>,
     follow_redirects: bool,
     max_redirects: u32,
+    solve_challenges: bool,
+    solve: bool,
+    early_hints: bool,
+    socks_http3: bool,
+    early_hint_cache: Mutex<early_hints::Cache>,
+    geoip: Option<geoip::GeoCache>,
     cookie_jar: Option<Mutex<CookieJar>>,
     session_cache: Option<SessionCache>,
     local_address: Option<IpAddr>,
@@ -609,6 +699,7 @@ pub struct Client {
     on_response: Option<OnResponseHook>,
     on_redirect: Option<OnRedirectHook>,
     max_retries: u32,
+    resend_posts: bool,
     max_response_body: u64,
     proxy_headers: Vec<(String, String)>,
     proxy_ca_certs: Vec<X509>,
@@ -616,9 +707,7 @@ pub struct Client {
     proxy_tls: OnceLock<connection::ProxyTls>,
     pub(super) ip_version: Option<IpVersion>,
     resolve_overrides: ResolveOverrides,
-    #[cfg(feature = "doh")]
     doh_resolver: Option<Arc<DohResolver>>,
-    #[cfg(feature = "doh")]
     native_https_resolver: Arc<crate::dns::NativeHttpsResolver>,
     h2_builder: http2::client::Builder,
     pool: Arc<ConnectionPool>,
@@ -626,6 +715,7 @@ pub struct Client {
     host_cache: Mutex<connection::HostCache>,
     quic_setup: OnceLock<Arc<QuicSetup>>,
     h3_connections: Arc<h3::H3Connections>,
+    h3_attempts: Arc<h3::H3Attempts>,
     total_bytes_sent: AtomicU64,
     total_bytes_received: Arc<AtomicU64>,
     client_hints: client_hints::ClientHintsState,
@@ -899,7 +989,7 @@ impl Client {
     /// [`Error::Json`] or [`Error::Io`] if that fails.
     pub fn save_session_to_file(&self, path: &str) -> Result<(), Error> {
         let json = self.save_session()?;
-        std::fs::write(path, json).map_err(Error::Io)
+        crate::proxy::write_private_file(std::path::Path::new(path), json.as_bytes())
     }
 
     /// Loads a session from a file written by [`save_session_to_file`](Self::save_session_to_file).
@@ -986,17 +1076,21 @@ impl Client {
                 crate::util::lock_recover(jar).cookie_header_for(&http_uri, context)
             });
 
-        let target = ws::WsTarget {
-            uri: &uri,
-            http_uri: &http_uri,
-            host: &host,
-            port,
-            secure,
-            proxy,
-            cookie: cookie.as_deref(),
-            extra_headers: &extra_headers,
+        let handshake = async {
+            let geo = self.geo(proxy).await?;
+            let target = ws::WsTarget {
+                uri: &uri,
+                http_uri: &http_uri,
+                host: &host,
+                port,
+                secure,
+                proxy,
+                cookie: cookie.as_deref(),
+                extra_headers: &extra_headers,
+                accept_language: geo.as_ref().and_then(|geo| geo.accept_language.as_deref()),
+            };
+            self.websocket_handshake(&target).await
         };
-        let handshake = self.websocket_handshake(&target);
         let (ws, response_headers) = tokio::time::timeout(self.timeout, handshake)
             .await
             .map_err(|_| Error::Timeout)??;
@@ -1044,8 +1138,23 @@ fn parse_resolve_entry(entry: &str) -> Result<(&str, u16, Vec<IpAddr>), Error> {
     Ok((host, port, addrs))
 }
 
-/// Closes the client's HTTP/3 connections as [`Client::close`] does.
-impl Drop for Client {
+impl std::ops::Deref for Client {
+    type Target = ClientInner;
+
+    fn deref(&self) -> &ClientInner {
+        &self.inner
+    }
+}
+
+impl Client {
+    pub(crate) fn handle(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl Drop for ClientInner {
     fn drop(&mut self) {
         self.close_h3();
     }

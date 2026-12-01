@@ -21,8 +21,10 @@ its default.
 \describe{
 \item{\code{browser}}{Browser profile to impersonate, such as \code{chrome},
 \code{firefox154}, \code{chrome-macos}, \code{safari-mobile266} or \code{okhttp5}. Without a
-version it is the newest one, without an OS desktop browsers impersonate
-Windows and Safari macOS. Default \code{"chrome"}.}
+version it is the newest one, for Chrome the one Google's update service
+installs; without an OS desktop browsers impersonate the host's system
+(Windows on Windows, else Linux), except Edge (Windows) and Safari
+(macOS). Default \code{"chrome"}.}
 \item{\code{profile_json}}{A custom browser profile as JSON, as
 \verb{$export_profile()} returns it. Overrides \code{browser}. Malformed JSON fails
 with \code{koon_json_error}.}
@@ -53,11 +55,27 @@ Prefer \code{proxy_ca_certs}. Default \code{FALSE}.}
 to.}
 \item{\code{retries}}{Automatic retries on transport errors. With \code{proxies},
 each retry takes the next proxy. A request that may already have reached
-the server is retried only for idempotent methods. Default 0.}
+the server is retried only if its method is idempotent or it has an
+\code{Idempotency-Key} header. For the resend browsers make when a reused
+connection drops a request, see \code{resend_posts}. Default 0.}
+\item{\code{resend_posts}}{Send a POST again on another connection when a
+reused HTTP/1.1 connection closes before the response, as Chrome and
+Firefox do. The same goes for PATCH and other non-idempotent methods.
+Usually the server closed the idle connection before the request arrived,
+but it may have handled it. Set to \code{FALSE}, such a request fails instead.
+It is still sent again if its upload broke off midway or if it has an
+\code{Idempotency-Key} or \code{X-Idempotency-Key} header. This resend does not
+count as one of the \code{retries}. Default \code{TRUE}.}
 \item{\code{locale}}{The user's language, such as \code{de-AT}, to match the
 proxy's country. The Accept-Language header becomes what the profile's
 browser sends for it: Chrome the list of the UI language it picks
 (\verb{de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7}), Safari \verb{de-DE,de;q=0.9}.}
+\item{\code{geoip}}{Look up the country of the IP the requests leave from and
+send its language as Accept-Language, as \code{locale} would; a \code{locale} given
+takes priority. The lookup is one request to \code{ipinfo.io} (else
+\code{ipwho.is}) through each proxy before its first request, kept for the
+client's life; a request whose lookup fails fails with
+\code{koon_proxy_error}. Default \code{FALSE}.}
 \item{\code{proxy_headers}}{Headers of the HTTP CONNECT request to the proxy,
 in order: session IDs, geo-targeting, authentication. A named character
 vector or a named list of single strings, e.g. \code{c("Accept-Language" = "de-DE")}.}

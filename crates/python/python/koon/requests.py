@@ -90,7 +90,7 @@ def _error(err: KoonError, request):
     """The requests exception for a koon error before the response head
     arrived, or None to raise it as is (an invalid argument)."""
     cls = {
-        "TIMEOUT": exceptions.ReadTimeout,
+        "TIMEOUT": exceptions.ConnectTimeout if err.phase == "connect" else exceptions.ReadTimeout,
         "TLS_ERROR": exceptions.SSLError,
         "PROXY_ERROR": exceptions.ProxyError,
         "INVALID_URL": exceptions.InvalidURL,

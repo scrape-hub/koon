@@ -129,6 +129,23 @@ fn deserialize_tls_sessions<'de, D: serde::Deserializer<'de>>(
     }
 }
 
+const BLOCKING_DECODE: usize = 1024 * 1024;
+
+pub(crate) async fn decompress_body_pooled(
+    data: Vec<u8>,
+    encoding: Option<String>,
+    max: u64,
+) -> Result<Vec<u8>, Error> {
+    if data.len() > BLOCKING_DECODE && encoding.is_some() {
+        tokio::task::spawn_blocking(move || decompress_body(data, encoding.as_deref(), max))
+            .await
+            .map_err(|e| Error::Io(std::io::Error::other(e)))
+            .and_then(|decoded| decoded)
+    } else {
+        decompress_body(data, encoding.as_deref(), max)
+    }
+}
+
 pub(crate) fn decompress_body(
     data: Vec<u8>,
     encoding: Option<&str>,
@@ -156,15 +173,22 @@ pub struct ContentDecoder {
 
 impl ContentDecoder {
     /// A decoder for a Content-Encoding header value, or `None` when there is nothing to decode (no
-    /// coding, or only `identity`) or a coding is unknown; the body is then used as it is. Uncapped
-    /// (see [`limit`](Self::limit)) until told otherwise.
+    /// coding, or only `identity`), a coding is unknown or there are more than five; the body is
+    /// then used as it is. Uncapped (see [`limit`](Self::limit)) until told otherwise.
     #[must_use]
     pub fn new(content_encoding: &str) -> Option<Self> {
-        let codings: Vec<String> = content_encoding
+        const MAX_CODINGS: usize = 5;
+        let mut codings = Vec::new();
+        for coding in content_encoding
             .split(',')
-            .map(|c| c.trim().to_ascii_lowercase())
-            .filter(|c| !c.is_empty() && c != "identity")
-            .collect();
+            .map(str::trim)
+            .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("identity"))
+        {
+            if codings.len() == MAX_CODINGS {
+                return None;
+            }
+            codings.push(coding.to_ascii_lowercase());
+        }
         if codings.is_empty() {
             return None;
         }
@@ -265,6 +289,15 @@ impl Capped {
     fn take(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.buf)
     }
+
+    fn reserve_for(&mut self, input: usize) {
+        const MAX_RESERVE: u64 = 8 << 20;
+        let want = (input as u64)
+            .saturating_mul(4)
+            .min(self.max)
+            .min(MAX_RESERVE);
+        self.buf.reserve(usize::try_from(want).unwrap_or(0));
+    }
 }
 
 impl std::io::Write for Capped {
@@ -333,6 +366,9 @@ impl Stage {
 
     fn decode(&mut self, data: &[u8]) -> std::io::Result<Vec<u8>> {
         use std::io::Write;
+        if let Some(sink) = self.sink() {
+            sink.reserve_for(data.len());
+        }
         match self {
             Self::Gzip(decoder) => {
                 feed(decoder, data)?;
@@ -417,11 +453,13 @@ impl Deflate {
                 self.decode(&head)
             }
             Self::Zlib(decoder) => {
+                decoder.get_mut().reserve_for(data.len());
                 feed(decoder, data)?;
                 decoder.flush()?;
                 Ok(decoder.get_mut().take())
             }
             Self::Raw(decoder) => {
+                decoder.get_mut().reserve_for(data.len());
                 feed(decoder, data)?;
                 decoder.flush()?;
                 Ok(decoder.get_mut().take())

@@ -21,6 +21,7 @@ use super::config::{QuicConfig, QuicStack};
 use crate::error::Error;
 use crate::http2::config::PseudoHeader;
 use crate::tls::config::TlsConfig;
+use crate::util::GrowingLru;
 
 const SESSION_CACHE_SIZE: usize = 256;
 
@@ -72,16 +73,18 @@ mod setting {
     pub const ENABLE_WEBTRANSPORT_DRAFT02: u64 = 0x2b60_3742;
 }
 
+const MAX_PARTITIONS: usize = 64;
+
 pub struct QuicSetup {
     config: QuicConfig,
     endpoint: EndpointConfig,
-    token_store: Arc<dyn TokenStore>,
     transport: Arc<TransportConfig>,
-    crypto: Arc<QuicBtlsConfig>,
+    partitions: Mutex<GrowingLru<String, Arc<QuicPartition>>>,
+    session_resumption: bool,
     tls: Arc<TlsConfig>,
     http3: h3fp::ClientFingerprint,
     peer_settings: Mutex<HashMap<String, h3fp::PeerSettings>>,
-    tickets: Option<Arc<TicketCache>>,
+
     server_rtts: Mutex<HashMap<(String, u16), Duration>>,
 }
 
@@ -94,24 +97,39 @@ impl QuicSetup {
         let mut tls = config.tls.clone().unwrap_or_else(|| tcp_tls.clone());
         tls.danger_accept_invalid_certs = tcp_tls.danger_accept_invalid_certs;
         let tls = Arc::new(tls);
-        let tickets = (session_resumption && config.session_resumption)
+        crypto_config(&tls, Arc::new(NoSessionCache))?;
+        Ok(Self {
+            config: config.clone(),
+            endpoint: endpoint_config(config)?,
+            transport: Arc::new(transport_config(config, None)?),
+            partitions: Mutex::new(GrowingLru::new(MAX_PARTITIONS)),
+            session_resumption: session_resumption && config.session_resumption,
+            tls,
+            http3: client_fingerprint(config),
+            peer_settings: Mutex::default(),
+            server_rtts: Mutex::default(),
+        })
+    }
+
+    fn partition(&self, key: &str) -> Result<Arc<QuicPartition>, Error> {
+        let mut partitions = crate::util::lock_recover(&self.partitions);
+        if let Some(found) = partitions.get(key) {
+            return Ok(found.clone());
+        }
+        let tickets = self
+            .session_resumption
             .then(|| Arc::new(TicketCache::default()));
         let session_cache: Arc<dyn SessionCache> = match &tickets {
             Some(tickets) => tickets.clone(),
             None => Arc::new(NoSessionCache),
         };
-        Ok(Self {
-            config: config.clone(),
-            endpoint: endpoint_config(config)?,
-            token_store: Arc::new(TokenMemoryCache::default()),
-            transport: Arc::new(transport_config(config, None)?),
-            crypto: Arc::new(crypto_config(&tls, session_cache)?),
-            tls,
-            http3: client_fingerprint(config),
-            peer_settings: Mutex::default(),
+        let made = Arc::new(QuicPartition {
+            crypto: Arc::new(crypto_config(&self.tls, session_cache)?),
             tickets,
-            server_rtts: Mutex::default(),
-        })
+            token_store: Arc::new(TokenMemoryCache::default()),
+        });
+        partitions.put(key.to_string(), made.clone());
+        Ok(made)
     }
 
     pub(crate) fn http3(&self) -> &h3fp::ClientFingerprint {
@@ -143,19 +161,26 @@ impl QuicSetup {
         self.config.stack != QuicStack::Apple
     }
 
+    pub(crate) fn resends_any_too_early(&self) -> bool {
+        self.config.stack == QuicStack::Chromium
+    }
+
     pub(crate) fn client_config(
         &self,
         host: &str,
         port: u16,
         ech_config_list: Option<&[u8]>,
+        partition: &str,
+        scope: &str,
     ) -> Result<ClientConfig, Error> {
+        let state = self.partition(partition)?;
         let rtt = crate::util::lock_recover(&self.server_rtts)
-            .get(&(host.to_string(), port))
+            .get(&(scoped(scope, host), port))
             .copied();
         let (version, rtt) = match self.config.stack {
             QuicStack::Chromium => (1, rtt),
             QuicStack::Apple => (1, None),
-            QuicStack::Neqo => match self.tickets.as_ref().and_then(|t| t.resumable(host)) {
+            QuicStack::Neqo => match state.tickets.as_ref().and_then(|t| t.resumable(host)) {
                 Some(version) => {
                     let millis = rtt.map(|rtt| {
                         Duration::from_millis(u64::try_from(rtt.as_millis()).unwrap_or(u64::MAX))
@@ -176,7 +201,7 @@ impl QuicSetup {
         let stack = self.config.stack;
         let ech_config_list = ech_config_list.map(<[u8]>::to_vec);
         let per_connection =
-            PerConnectionConfig::new(self.crypto.clone(), move |ssl, host, params| {
+            PerConnectionConfig::new(state.crypto.clone(), move |ssl, host, params| {
                 crate::tls::connector::configure_quic_ssl(
                     ssl,
                     &tls,
@@ -202,14 +227,14 @@ impl QuicSetup {
         let mut client = ClientConfig::new(Arc::new(per_connection));
         client.version(version);
         client.transport_config(transport);
-        client.token_store(self.token_store.clone());
+        client.token_store(state.token_store.clone());
         client.initial_dst_cid_provider(Arc::new(move || initial_dcid(stack)));
         Ok(client)
     }
 
-    pub(crate) fn remember_rtt(&self, host: &str, port: u16, rtt: Option<Duration>) {
+    pub(crate) fn remember_rtt(&self, scope: &str, host: &str, port: u16, rtt: Option<Duration>) {
         let mut rtts = crate::util::lock_recover(&self.server_rtts);
-        let key = (host.to_string(), port);
+        let key = (scoped(scope, host), port);
         match rtt {
             Some(rtt) => {
                 if rtts.len() >= SESSION_CACHE_SIZE && !rtts.contains_key(&key) {
@@ -241,18 +266,50 @@ impl QuicSetup {
         })
     }
 
-    pub(crate) fn peer_settings(&self, host: &str) -> Option<h3fp::PeerSettings> {
+    #[cfg(feature = "socks")]
+    pub(crate) fn endpoint_over(
+        &self,
+        socket: Arc<dyn quinn::AsyncUdpSocket>,
+    ) -> Result<Endpoint, Error> {
+        Endpoint::new_with_abstract_socket(
+            self.endpoint.clone(),
+            None,
+            socket,
+            quinn::default_runtime()
+                .ok_or_else(|| Error::Quic("No async runtime available".into(), None))?,
+        )
+        .map_err(|e| {
+            let message = format!("Failed to create QUIC endpoint: {e}");
+            Error::Quic(message, crate::error::boxed(e))
+        })
+    }
+
+    pub(crate) fn peer_settings(&self, scope: &str, host: &str) -> Option<h3fp::PeerSettings> {
         crate::util::lock_recover(&self.peer_settings)
-            .get(host)
+            .get(&scoped(scope, host))
             .cloned()
     }
 
-    pub(crate) fn remember_peer_settings(&self, host: &str, settings: h3fp::PeerSettings) {
+    pub(crate) fn remember_peer_settings(
+        &self,
+        scope: &str,
+        host: &str,
+        settings: h3fp::PeerSettings,
+    ) {
         let mut remembered = crate::util::lock_recover(&self.peer_settings);
-        if remembered.len() >= SESSION_CACHE_SIZE && !remembered.contains_key(host) {
+        let host = scoped(scope, host);
+        if remembered.len() >= SESSION_CACHE_SIZE && !remembered.contains_key(&host) {
             remembered.clear();
         }
-        remembered.insert(host.to_string(), settings);
+        remembered.insert(host, settings);
+    }
+}
+
+fn scoped(scope: &str, host: &str) -> String {
+    if scope.is_empty() {
+        host.to_string()
+    } else {
+        format!("{scope}\u{1}{host}")
     }
 }
 
@@ -534,6 +591,12 @@ fn neqo_first_initial(rng: &mut dyn RngCore) -> u64 {
     let mut r = [0u8; 2];
     rng.fill_bytes(&mut r);
     1 + u64::from(r[0] & 0x1f) + (u64::from(r[1].saturating_sub(224)) << 5)
+}
+
+struct QuicPartition {
+    crypto: Arc<QuicBtlsConfig>,
+    tickets: Option<Arc<TicketCache>>,
+    token_store: Arc<dyn TokenStore>,
 }
 
 struct TicketCache {

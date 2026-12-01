@@ -123,21 +123,14 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
 
 impl super::Client {
     async fn lookup(&self, host: &str, use_doh: bool) -> Result<Vec<IpAddr>, Error> {
-        #[cfg(feature = "doh")]
         let doh = self.doh_resolver.as_ref().filter(|_| use_doh);
-        #[cfg(not(feature = "doh"))]
-        let doh: Option<&()> = {
-            let _ = use_doh;
-            None
-        };
 
         if let Some(addrs) = crate::util::lock_recover(&self.host_cache).get(host, doh.is_some()) {
             return Ok(addrs);
         }
         let addrs: Vec<IpAddr> = match doh {
-            #[cfg(feature = "doh")]
             Some(resolver) => resolver.resolve(host).await?,
-            _ => tokio::net::lookup_host((host, 0))
+            None => tokio::net::lookup_host((host, 0))
                 .await
                 .map_err(|e| Error::Dns(format!("resolving {host}: {e}"), crate::error::boxed(e)))?
                 .map(|addr| addr.ip())
@@ -221,25 +214,37 @@ impl super::Client {
         let mut pending = FuturesUnordered::new();
         let mut next = addrs.iter();
         let mut last_error: Option<io::Error> = None;
+        let delay = tokio::time::sleep(CONNECTION_ATTEMPT_DELAY);
+        tokio::pin!(delay);
 
-        if let Some(&addr) = next.next() {
-            pending.push(Box::pin(self.connect_addr(addr)));
-        }
         loop {
             if pending.is_empty() {
                 let Some(&addr) = next.next() else { break };
                 pending.push(Box::pin(self.connect_addr(addr)));
+                delay
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + CONNECTION_ATTEMPT_DELAY);
             }
-            let delay = tokio::time::sleep(CONNECTION_ATTEMPT_DELAY);
             tokio::select! {
                 Some(result) = pending.next() => match result {
                     Ok(stream) => return Ok(stream),
-                    Err(e) => last_error = Some(e),
+                    Err(e) => {
+                        last_error = Some(e);
+                        if let Some(&addr) = next.next() {
+                            pending.push(Box::pin(self.connect_addr(addr)));
+                            delay
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + CONNECTION_ATTEMPT_DELAY);
+                        }
+                    }
                 },
-                _ = delay, if next.len() > 0 => {
+                () = &mut delay, if next.len() > 0 => {
                     if let Some(&addr) = next.next() {
                         pending.push(Box::pin(self.connect_addr(addr)));
                     }
+                    delay
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + CONNECTION_ATTEMPT_DELAY);
                 }
             }
         }
@@ -269,6 +274,32 @@ impl super::Client {
             });
         };
 
+        let tcp = self.connect_proxy_tcp(proxy).await?;
+        let peer_addr = tcp.peer_addr().ok().map(|a| a.ip().to_string());
+
+        let io: BoxedIo = match proxy.kind {
+            ProxyKind::Socks5 => self.socks5_handshake(tcp, proxy, host, port).await?,
+            ProxyKind::Http => {
+                let io: BoxedIo = Box::new(tcp);
+                if tunnel {
+                    self.connect_tunnel(io, proxy, host, port).await?
+                } else {
+                    io
+                }
+            }
+            ProxyKind::Https => {
+                let io: BoxedIo = Box::new(self.proxy_tls_handshake(tcp, proxy).await?);
+                if tunnel {
+                    self.connect_tunnel(io, proxy, host, port).await?
+                } else {
+                    io
+                }
+            }
+        };
+        Ok(OpenedStream { io, peer_addr })
+    }
+
+    pub(super) async fn connect_proxy_tcp(&self, proxy: &ProxyConfig) -> Result<TcpStream, Error> {
         let bare_proxy_host = strip_brackets(proxy.host());
         let proxy_ips = match (
             self.resolve_override(proxy.host(), proxy.port()),
@@ -294,37 +325,14 @@ impl super::Client {
             })
             .map(|ip| SocketAddr::new(ip, proxy.port()))
             .collect();
-        let tcp = self
-            .connect_any(&interleave_families(proxy_addrs))
+        self.connect_any(&interleave_families(proxy_addrs))
             .await
             .map_err(|e| {
                 Error::Proxy(
                     format!("cannot connect to proxy: {e}"),
                     crate::error::boxed(e),
                 )
-            })?;
-        let peer_addr = tcp.peer_addr().ok().map(|a| a.ip().to_string());
-
-        let io: BoxedIo = match proxy.kind {
-            ProxyKind::Socks5 => self.socks5_handshake(tcp, proxy, host, port).await?,
-            ProxyKind::Http => {
-                let io: BoxedIo = Box::new(tcp);
-                if tunnel {
-                    self.connect_tunnel(io, proxy, host, port).await?
-                } else {
-                    io
-                }
-            }
-            ProxyKind::Https => {
-                let io: BoxedIo = Box::new(self.proxy_tls_handshake(tcp, proxy).await?);
-                if tunnel {
-                    self.connect_tunnel(io, proxy, host, port).await?
-                } else {
-                    io
-                }
-            }
-        };
-        Ok(OpenedStream { io, peer_addr })
+            })
     }
 
     #[cfg(feature = "socks")]
@@ -449,6 +457,7 @@ impl super::Client {
         port: u16,
         proxy: Option<&ProxyConfig>,
         alpn: AlpnMode,
+        partition: &super::partition::Partition,
     ) -> Result<(SslStream<BoxedIo>, Option<String>), Error> {
         let ech_lookup = async {
             match proxy {
@@ -460,7 +469,11 @@ impl super::Client {
             tokio::join!(ech_lookup, self.open_stream(host, port, proxy, true));
         let opened = opened?;
 
-        let session_key = session_key(host, port, proxy.map(|p| &p.url));
+        let session_key = format!(
+            "{}{}",
+            session_key(host, port, proxy.map(|p| &p.url)),
+            partition.session_suffix(host)
+        );
 
         let first = self
             .tls_handshake(
@@ -579,78 +592,107 @@ impl super::Client {
         )
     }
 
-    #[cfg_attr(not(feature = "doh"), allow(unused_variables))]
     pub(super) async fn get_ech_config(&self, host: &str, port: u16) -> Option<Vec<u8>> {
-        #[cfg(feature = "doh")]
-        {
-            if self.doh_resolver.is_none() && !self.follows_https_rr() {
-                return None;
-            }
-            return self.https_record(host, port).await?.ech_config_list;
+        if self.doh_resolver.is_none() && !self.follows_https_rr() {
+            return None;
         }
-        #[cfg(not(feature = "doh"))]
-        None
+        let wait = if self.is_chromium() {
+            Duration::ZERO
+        } else {
+            HTTPS_RR_TIMEOUT
+        };
+        self.https_record(host, port, wait).await?.ech_config_list
     }
 
-    #[cfg(feature = "doh")]
-    async fn https_record(&self, host: &str, port: u16) -> Option<crate::dns::HttpsRecord> {
-        let doh = self.doh_resolver.clone();
-        let native = self.native_https_resolver.clone();
-        let name = host.to_string();
-        let lookup = tokio::spawn(async move {
-            match doh {
-                Some(resolver) => resolver.query_https_records(&name).await,
-                None => native.query_https_records(&name).await,
-            }
-        });
-        let records = tokio::time::timeout(HTTPS_RR_TIMEOUT, lookup)
-            .await
-            .ok()?
-            .ok()?
-            .ok()?;
-        let chromium = matches!(
+    fn is_chromium(&self) -> bool {
+        matches!(
             self.profile.header_family,
             Some(super::headers::Family::Chromium)
-        );
-        select_https_record(records, port, chromium)
+        )
     }
 
-    #[cfg_attr(not(feature = "doh"), allow(unused_variables))]
-    pub(super) async fn https_rr_h3_port(&self, host: &str, port: u16) -> Option<u16> {
-        #[cfg(feature = "doh")]
-        {
-            let record = self.https_record(host, port).await?;
-            record
-                .alpn
-                .iter()
-                .any(|p| p == "h3")
-                .then_some(record.port.unwrap_or(port))
+    pub(super) fn https_record_wait(&self, elapsed: Duration) -> Duration {
+        if self.is_chromium() {
+            chrome_https_record_wait(elapsed).max(CHROME_HTTPS_RR_WAIT_MAX.saturating_sub(elapsed))
+        } else {
+            HTTPS_RR_TIMEOUT.saturating_sub(elapsed)
         }
-        #[cfg(not(feature = "doh"))]
-        None
     }
 
-    #[cfg_attr(not(feature = "doh"), allow(unused_variables))]
-    pub(super) async fn hinted_addresses(&self, host: &str, port: u16) -> Option<Vec<IpAddr>> {
-        #[cfg(feature = "doh")]
+    async fn https_record(
+        &self,
+        host: &str,
+        port: u16,
+        wait: Duration,
+    ) -> Option<crate::dns::HttpsRecord> {
+        let bare = strip_brackets(host);
+        if bare.parse::<IpAddr>().is_ok()
+            || bare.eq_ignore_ascii_case("localhost")
+            || bare.to_ascii_lowercase().ends_with(".localhost")
         {
-            if !self.prefers_https_rr_hints() {
-                return None;
+            return None;
+        }
+        let cached = match &self.doh_resolver {
+            Some(resolver) => resolver.cached_https_records(host),
+            None => self.native_https_resolver.cached_https_records(host),
+        };
+        let records = match cached {
+            Some(records) => records,
+            None => {
+                let doh = self.doh_resolver.clone();
+                let native = self.native_https_resolver.clone();
+                let name = host.to_string();
+                let lookup = tokio::spawn(async move {
+                    match doh {
+                        Some(resolver) => resolver.query_https_records(&name).await,
+                        None => native.query_https_records(&name).await,
+                    }
+                });
+                if wait.is_zero() {
+                    return None;
+                }
+                tokio::time::timeout(wait, lookup).await.ok()?.ok()?.ok()?
             }
-            let hints = self.https_record(host, port).await?.hint_addresses();
-            (!hints.is_empty()).then(|| routable_first(hints))
-        }
-        #[cfg(not(feature = "doh"))]
-        None
+        };
+        select_https_record(records, port, self.is_chromium())
     }
 
-    #[cfg(feature = "doh")]
+    pub(super) async fn https_rr_h3_port(
+        &self,
+        host: &str,
+        port: u16,
+        wait: Duration,
+    ) -> Option<u16> {
+        let record = self.https_record(host, port, wait).await?;
+        record
+            .alpn
+            .iter()
+            .any(|p| p == "h3")
+            .then_some(record.port.unwrap_or(port))
+    }
+
+    pub(super) async fn hinted_addresses(&self, host: &str, port: u16) -> Option<Vec<IpAddr>> {
+        if !self.prefers_https_rr_hints() {
+            return None;
+        }
+        let hints = self
+            .https_record(host, port, HTTPS_RR_TIMEOUT)
+            .await?
+            .hint_addresses();
+        (!hints.is_empty()).then(|| routable_first(hints))
+    }
+
     fn prefers_https_rr_hints(&self) -> bool {
         self.follows_https_rr() && self.quic_stack_is_apple()
     }
 }
 
-#[cfg(feature = "doh")]
+fn chrome_https_record_wait(elapsed: Duration) -> Duration {
+    (elapsed / 5).clamp(Duration::from_millis(5), CHROME_HTTPS_RR_WAIT_MAX)
+}
+
+const CHROME_HTTPS_RR_WAIT_MAX: Duration = Duration::from_millis(50);
+
 fn select_https_record(
     records: Vec<crate::dns::HttpsRecord>,
     port: u16,
@@ -661,7 +703,6 @@ fn select_https_record(
         .find(|record| !chromium || record.port.is_none_or(|p| p == port))
 }
 
-#[cfg(feature = "doh")]
 fn routable_first(addrs: Vec<IpAddr>) -> Vec<IpAddr> {
     let routable = |ip: &IpAddr| {
         let bind = match ip {
@@ -677,8 +718,7 @@ fn routable_first(addrs: Vec<IpAddr>) -> Vec<IpAddr> {
     usable
 }
 
-#[cfg(feature = "doh")]
-const HTTPS_RR_TIMEOUT: Duration = Duration::from_millis(300);
+pub(super) const HTTPS_RR_TIMEOUT: Duration = Duration::from_millis(300);
 
 struct TlsFailure {
     error: Error,

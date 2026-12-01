@@ -4,6 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use http::Method;
 use indexmap::IndexMap;
+use koon_core::header_value;
 use koon_core::multipart::Multipart;
 use koon_core::options::{Hook, Kind, OptionError, Options, Scope, Target, Value};
 use koon_core::profile::BrowserProfile;
@@ -20,6 +21,13 @@ use napi_derive::napi;
 /// This captures Rust panics that would otherwise silently crash the Node.js process.
 #[napi::module_init]
 fn init_module() {
+    create_custom_tokio_runtime(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("failed to start the tokio runtime"),
+    );
     std::panic::set_hook(Box::new(|info| {
         let thread = std::thread::current();
         let thread_name = thread.name().unwrap_or("<unnamed>");
@@ -168,14 +176,6 @@ fn to_koon_headers(headers: &[(String, String)]) -> Vec<KoonHeader> {
             value: value.clone(),
         })
         .collect()
-}
-
-/// The value of the first header named `name`, ignoring ASCII case.
-fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value.as_str())
 }
 
 fn to_js<T: ToNapiValue>(env: Env, value: T) -> Result<JsUnknown> {
@@ -533,35 +533,33 @@ fn partition_key(
     cross_site_ancestor: Option<bool>,
     opaque: Option<bool>,
 ) -> Result<Option<PartitionKey>> {
-    if opaque == Some(true) {
-        return Ok(Some(PartitionKey::Opaque));
-    }
-    let Some(key) = key else {
-        return Ok(None);
+    let (top_level_site, cross_site_ancestor) = match key {
+        None => (None, cross_site_ancestor),
+        Some(key) => match key.get_type()? {
+            ValueType::Null => (None, cross_site_ancestor),
+            ValueType::String => (
+                Some(key.coerce_to_string()?.into_utf8()?.into_owned()?),
+                cross_site_ancestor,
+            ),
+            ValueType::Object => {
+                let key = key.coerce_to_object()?;
+                let site = key
+                    .get::<_, String>("topLevelSite")?
+                    .ok_or_else(|| invalid_argument("partitionKey has no topLevelSite"))?;
+                (Some(site), key.get::<_, bool>("hasCrossSiteAncestor")?)
+            }
+            _ => {
+                return Err(invalid_argument(
+                    "partitionKey must be a string, an object or null",
+                ));
+            }
+        },
     };
-    let (top_level_site, cross_site_ancestor) = match key.get_type()? {
-        ValueType::Null => return Ok(None),
-        ValueType::String => (
-            key.coerce_to_string()?.into_utf8()?.into_owned()?,
-            cross_site_ancestor,
-        ),
-        ValueType::Object => {
-            let key = key.coerce_to_object()?;
-            let site = key
-                .get::<_, String>("topLevelSite")?
-                .ok_or_else(|| invalid_argument("partitionKey has no topLevelSite"))?;
-            (site, key.get::<_, bool>("hasCrossSiteAncestor")?)
-        }
-        _ => {
-            return Err(invalid_argument(
-                "partitionKey must be a string, an object or null",
-            ));
-        }
-    };
-    Ok(Some(PartitionKey::Site {
+    Ok(PartitionKey::from_export(
         top_level_site,
-        cross_site_ancestor: cross_site_ancestor.unwrap_or(false),
-    }))
+        cross_site_ancestor,
+        opaque == Some(true),
+    ))
 }
 
 /// A cookie as `cookies()` returns it, in the shape `setCookies()` takes.
@@ -592,10 +590,11 @@ impl From<CookieParams> for KoonExportedCookie {
             http_only: cookie.http_only,
             same_site: cookie.same_site,
             host_only: cookie.host_only,
-            partition_key: cookie.partition_key.and_then(|key| match key {
-                PartitionKey::Site { top_level_site, .. } => Some(top_level_site),
-                PartitionKey::Opaque => None,
-            }),
+            partition_key: cookie
+                .partition_key
+                .as_ref()
+                .and_then(PartitionKey::top_level_site)
+                .map(String::from),
         }
     }
 }
@@ -700,8 +699,8 @@ pub struct KoonResponse {
     pub connection_reused: bool,
     #[napi(readonly)]
     pub remote_address: Option<String>,
-    #[napi(readonly)]
-    pub blocked_by: Option<String>,
+    /// Worked out on first access (see `blocked_by()`).
+    blocked_by: std::sync::OnceLock<Option<&'static str>>,
     headers: Vec<(String, String)>,
     request_headers: Vec<(String, String)>,
     /// Shared with the `body` Buffer once that is created, without a copy.
@@ -714,7 +713,7 @@ pub struct KoonResponse {
 impl From<koon_core::HttpResponse> for KoonResponse {
     fn from(response: koon_core::HttpResponse) -> Self {
         Self {
-            blocked_by: response.blocked_by().map(str::to_owned),
+            blocked_by: std::sync::OnceLock::new(),
             status: response.status,
             version: response.version,
             url: response.url,
@@ -744,6 +743,16 @@ impl ObjectFinalize for KoonResponse {
 
 #[napi]
 impl KoonResponse {
+    /// The bot protection that answered instead of the page, or `null`.
+    #[napi(getter)]
+    pub fn blocked_by(&self) -> Option<String> {
+        self.blocked_by
+            .get_or_init(|| {
+                koon_core::blocked_by(self.status, &self.headers, &self.body, &self.url)
+            })
+            .map(str::to_owned)
+    }
+
     /// Alias for `status`.
     #[napi(getter)]
     pub const fn status_code(&self) -> u16 {

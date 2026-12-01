@@ -27,8 +27,8 @@ pip install "koon[requests]"   # with the requests adapter's dependency
 **R**
 ```r
 # Windows, or macOS on Apple silicon, with R 4.6: the prebuilt package of the release
-install.packages("https://github.com/scrape-hub/koon/releases/download/v2.2.0/koon_2.2.0.zip", repos = NULL)  # Windows
-install.packages("https://github.com/scrape-hub/koon/releases/download/v2.2.0/koon_2.2.0.tgz", repos = NULL)  # macOS
+install.packages("https://github.com/scrape-hub/koon/releases/download/v2.3.0/koon_2.3.0.zip", repos = NULL)  # Windows
+install.packages("https://github.com/scrape-hub/koon/releases/download/v2.3.0/koon_2.3.0.tgz", repos = NULL)  # macOS
 
 # Other platforms and R versions build from source: Rust 1.85+ and CMake, on Windows
 # also Rtools and `rustup target add x86_64-pc-windows-gnu`
@@ -48,7 +48,7 @@ cargo install --locked --git https://github.com/scrape-hub/koon koon-cli
 ```javascript
 import { Koon } from 'koonjs';
 
-const client = new Koon({ browser: 'chrome' });   // latest Chrome koon knows
+const client = new Koon({ browser: 'chrome' });   // the Chrome Google installs now
 const resp = await client.get('https://httpbin.org/json');
 console.log(resp.ok);      // true
 console.log(resp.text());  // body as string
@@ -114,42 +114,44 @@ Every fingerprint change of every browser is checked against captures from the r
 | upwork.com | 403 | 403 | 200 |
 | investing.com | 403 | 403 | 200 |
 
-**Always the current browser.** Sites turn away browsers that are a few months out of date: American Airlines, Emirates and Hilton let in today's Firefox and not last spring's. koon follows the newest Chrome, Firefox and Safari, and `chrome` or `firefox` without a version always means the newest one koon knows.
+**Always the current browser.** Sites turn away browsers that are a few months out of date: American Airlines, Emirates and Hilton let in today's Firefox and not last spring's. koon follows the newest Chrome, Firefox and Safari. `firefox` without a version means the newest Firefox koon knows, `chrome` the Chrome that Google's updater installs right now: while a new Chrome rolls out, that is still the one before, and some sites turn the new one away until then.
 
 ## Limits
 
-koon does not run JavaScript. A site that puts a JavaScript challenge first (Akamai, DataDome, AWS WAF, Kasada, PerimeterX) needs a real browser once; `blockedBy` says when that happens. Hand the browser's cookies to koon with `setCookies()` (`set_cookies()` in Python and R) and koon usually carries on from there.
+koon does not run JavaScript. It clears Akamai's bm-verify page itself, as the browser does, because that page only needs a sum posted back. A site that puts any other JavaScript challenge first (Akamai's other challenges, DataDome, AWS WAF, Kasada, PerimeterX) needs a real browser once; `blockedBy` says when that happens. Hand the browser's cookies to koon with `setCookies()` (`set_cookies()` in Python and R) and koon usually carries on from there.
 
 Pick proxies whose operating system matches the profile. Bot protection compares the TCP/IP fingerprint of a connection (TTL, TCP window size and options) with the OS the browser claims; that layer comes from the kernel of the machine or proxy that opens the TCP connection, not from koon. A Windows Chrome profile through a Linux datacenter proxy is a mismatch no HTTP client can hide.
 
 Match the language to the IP as well. koon asks for English pages unless you set `locale`, and some sites turn away a request whose language does not fit the country of its IP. `locale` is the user's language, such as `de-AT`, and koon sends what the browser itself sends for it: Chrome `de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7`, Edge `de,de-DE;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6`, Safari `de-DE,de;q=0.9`.
 
+With `geoip` koon finds the country itself: before the first request through a proxy, it asks `ipinfo.io` (or `ipwho.is` if that fails) through that proxy which country its IP is in, and sends that country's language as `locale` would. It is off by default, because it is a request to a third party.
+
 ## Supported browsers
 
 | Browser | Versions | Platforms | Profiles |
 |---------|----------|-----------|----------|
-| Chrome | 131-158 | Windows, macOS, Linux, Android | 112 |
-| Firefox | 135-159 | Windows, macOS, Linux, Android | 100 |
+| Chrome | 131-159 | Windows, macOS, Linux, Android | 116 |
+| Firefox | 135-161 | Windows, macOS, Linux, Android | 108 |
 | Safari | 15.6-27.0 | macOS, iOS | 41 |
-| Edge | 131-157 | Windows, macOS, Android | 81 |
-| Opera | 124-139 | Windows, macOS, Linux | 48 |
+| Edge | 131-158 | Windows, macOS, Android | 84 |
+| Opera | 124-141 | Windows, macOS, Linux | 54 |
 | Opera Mobile | 102 | Android | 1 |
-| Brave | 153-157 (1.95 to 1.99) | Windows, macOS, Linux, Android | 20 |
+| Brave | 153-158 (1.95 to 1.100) | Windows, macOS, Linux, Android | 24 |
 | Samsung Internet | 29-30 | Android | 2 |
 | OkHttp | 4, 5 | Android | 2 |
 
-**407 profiles** total. `koon --list-browsers`, `Koon.browsers()` (Node), `koon.browsers()` (Python) and `koon_browsers()` (R) list them all.
+**432 profiles** total. `koon --list-browsers`, `Koon.browsers()` (Node), `koon.browsers()` (Python) and `koon_browsers()` (R) list them all.
 
 ### Profile naming
 
-Format: `{browser}{version}{-os}`. All parts but the browser name are optional, dash included (`chrome154-macos` or `chrome154macos`). Omit the version for the latest of any browser. Without an OS, desktop browsers default to Windows except Safari (macOS); Brave is named by the Chromium version it reports (`brave157` = Brave 1.99).
+Format: `{browser}{version}{-os}`. All parts but the browser name are optional, dash included (`chrome154-macos` or `chrome154macos`). Omit the version for the latest of any browser. Without an OS, desktop browsers take the host's system (Windows on Windows, Linux elsewhere) except Edge (Windows, it has no Linux profile) and Safari (macOS); Brave is named by the Chromium version it reports (`brave158` = Brave 1.100).
 
 | Browser | Example profiles |
 |---------|-------------------|
-| Chrome, Firefox, Opera | `chrome158`, `-windows`, `-macos`, `-linux` |
-| Edge, Brave | `edge157`, `-windows`, `-macos` (Brave also `-linux`) |
+| Chrome, Firefox, Opera | `chrome159`, `-windows`, `-macos`, `-linux` |
+| Edge, Brave | `edge158`, `-windows`, `-macos` (Brave also `-linux`) |
 | Safari | `safari270-macos` |
-| Chrome/Firefox/Edge/Brave Mobile (Android) | `chrome-mobile158`, `firefox-mobile159`, `edge-mobile157`, `brave-mobile157` |
+| Chrome/Firefox/Edge/Brave Mobile (Android) | `chrome-mobile159`, `firefox-mobile161`, `edge-mobile158`, `brave-mobile158` |
 | Safari Mobile (iOS) | `safari-mobile270` |
 | Samsung Internet, Opera Mobile (Android) | `samsung30`, `opera-mobile102` |
 | OkHttp | `okhttp4`, `okhttp5` (`-android` suffix optional) |
@@ -167,7 +169,7 @@ Chrome Mobile and Firefox Mobile send their desktop counterpart's fingerprint wi
 - **Fingerprint self-test**: `koon verify` checks your installed koon against the real browsers' fingerprints (see [below](#fingerprint-self-test))
 - **TLS sessions and certificates**: session tickets per origin, used once, over TCP and QUIC; certificates verified against Mozilla's roots plus every trust anchor of the Chrome Root Store
 - **Cookies and sessions**: a jar with domain, path, expiry, Secure, HttpOnly, SameSite, `__Host-`/`__Secure-` prefixes and public-suffix protection; import and export as Playwright/CDP cookie objects; save and load cookies and TLS tickets as JSON
-- **Proxies**: HTTP, HTTPS and SOCKS5 (`socks5://` or `socks5h://`, both resolved by the proxy), round-robin rotation, custom CONNECT headers; retries switch the proxy and never send a POST twice; through a proxy, koon does not use HTTP/3
+- **Proxies**: HTTP, HTTPS and SOCKS5 (`socks5://` or `socks5h://`, both resolved by the proxy), round-robin rotation, custom CONNECT headers; retries switch the proxy and repeat a POST only if it has an `Idempotency-Key` header; through a proxy, koon does not use HTTP/3, except with `socks_http3` over a SOCKS5 proxy that relays UDP
 - **MITM proxy server**: re-sends any program's traffic through koon; loopback only unless allowed, optional authentication, capped connections
 - **WebSocket**: `wss://` and `ws://` with the browser's handshake, over HTTP/2 where the browser uses it; send and receive concurrently
 - **Streaming**: response bodies read on demand with backpressure, uploads from a stream (Rust, and the CLI for files over 16 MiB), multipart forms with the browser's boundary format
@@ -175,9 +177,11 @@ Chrome Mobile and Firefox Mobile send their desktop counterpart's fingerprint wi
 - **Per-request options**: headers, timeout, proxy and redirect following without touching the client
 - **Response body cap**: 100 MiB by default, decompression bombs included
 - **Request headers on every response**: exactly what was sent, HTTP/2 and HTTP/3 pseudo-headers included
+- **Early Hints**: with `earlyHints: true` a Chromium client loads what a 103 response preloads, as Chrome does; off by default
+- **Challenge pages**: Akamai's bm-verify page is cleared the way the browser clears it (the post, the frame, the reload), buffered and streamed; `solveChallenges: false` (`solve_challenges` in Python, R and Rust, `--no-solve` in the CLI) leaves it to the caller
 - **Bot protection named**: `blockedBy` (`blocked_by` in Python, R and Rust) names the bot protection that answered instead of the page (Cloudflare, Akamai, DataDome, ...), which the status code alone does not tell; as a function also for fetch(), streamed and httpx/requests responses
 - **Plain HTTP**: `http://` with the header set browsers use for insecure origins
-- **Network options**: local address binding, IPv4 or IPv6 only, host pinning like curl's `--resolve`, `locale` for an Accept-Language that matches the proxy's country
+- **Network options**: local address binding, IPv4 or IPv6 only, host pinning like curl's `--resolve`, `locale` for an Accept-Language that matches the proxy's country, or `geoip` to look that country up
 - **Key logging**: `SSLKEYLOGFILE` writes the TLS secrets (TCP, QUIC and DoH) for Wireshark
 - **Custom profiles**: export a profile as JSON, change it and load it back (see [Custom profiles](#custom-profiles))
 - **Drop-in adapters**: an httpx transport, a requests adapter and a `fetch()` for Node; `KoonSync`, a blocking Python client
@@ -192,7 +196,7 @@ import { Koon, KoonProxy } from 'koonjs';
 
 // Browser profile + options
 const client = new Koon({
-  browser: 'chrome',                   // latest Chrome on Windows; Koon.browsers() lists all
+  browser: 'chrome',                   // current Chrome on Windows; Koon.browsers() lists all
   headers: { 'X-Custom': 'value' },    // or [name, value] pairs, a Map, a fetch Headers
   proxy: 'socks5://127.0.0.1:1080',    // optional
   timeout: 15,                         // seconds, fractions allowed; 0 = no timeout
@@ -220,7 +224,7 @@ const r5 = await client.patch('https://httpbin.org/patch', 'data');
 const r6 = await client.head('https://httpbin.org/get');
 
 // User-Agent (useful for Puppeteer/Playwright sync)
-console.log(client.userAgent);  // "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ... Chrome/155..."
+console.log(client.userAgent);  // "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ... Chrome/158..." on Windows
 
 // Response
 console.log(r1.ok);                             // true (status 2xx)
@@ -350,7 +354,7 @@ import koon
 from koon import KoonSync
 
 # Browser profile + options; leaving the with block shuts the client down
-with KoonSync("chrome",                          # latest Chrome on Windows
+with KoonSync("chrome",                          # current Chrome on Windows
     headers={"X-Custom": "value"},               # or a list of (name, value) pairs
     timeout=15,                                  # seconds, fractions allowed; 0 = no timeout
     retries=3,                                   # retry on transport errors
@@ -404,7 +408,7 @@ with KoonSync("chrome",                          # latest Chrome on Windows
     client2.load_session(session)
 
     # User-Agent (useful for Puppeteer/Playwright sync)
-    print(client.user_agent)  # "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ... Chrome/155..."
+    print(client.user_agent)  # "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ... Chrome/158..." on Windows
 
     # Streaming: the body is read as it arrives, decoded (decode=False for the
     # bytes as sent); leaving the with block (or close()) drops the rest of it
@@ -681,9 +685,6 @@ one fits (6 host not resolved, 7 connection failed, 22 HTTP error with
 ```toml
 [dependencies]
 koon-core = { git = "https://github.com/scrape-hub/koon.git" }
-# Without the default `doh` feature, profiles find neither HTTP/3 nor real ECH
-# from DNS HTTPS records:
-# koon-core = { git = "https://github.com/scrape-hub/koon.git", default-features = false, features = ["socks"] }
 ```
 
 BoringSSL is built with the optimisation level of your profile. Debug builds
@@ -702,7 +703,7 @@ use koon_core::{Body, BrowserProfile, Chrome, Client, Os, RequestOptions, parse_
 
 #[tokio::main]
 async fn main() -> Result<(), koon_core::Error> {
-    // The latest Chrome koon knows (Windows), or a specific version and OS
+    // The Chrome Google installs now (Windows), or a specific version and OS
     let _latest = Client::new(Chrome::latest())?;
     let _macos = Client::new(Chrome::version(154, Os::MacOS)?)?;
 
@@ -750,8 +751,8 @@ async fn main() -> Result<(), koon_core::Error> {
 fingerprints of the real browsers. Each profile connects to
 [tls.browserleaks.com](https://tls.browserleaks.com/json) (tls.peet.ws if that
 fails), which reports the JA4, JA3N, JA3 and Akamai HTTP/2 fingerprint it sees.
-Where a QUIC reference exists (Chrome 134-158, Edge 153-157, Opera 136-139, Brave, Opera Mobile,
-Firefox 155-159 on the desktop and 146-159 on Android, and the Safari releases whose transport
+Where a QUIC reference exists (Chrome 134-159, Edge 153-158, Opera 136-141, Brave, Opera Mobile,
+Firefox 155-161 on the desktop and 146-161 on Android, and the Safari releases whose transport
 parameters were captured;
 Samsung Internet uses no HTTP/3), the
 check also goes over HTTP/3 to quic.browserleaks.com for the QUIC JA4. Every
@@ -759,9 +760,9 @@ field is compared with the value captured from the real browser.
 
 ```
 $ koon verify -b firefox
-firefox -> firefox159-windows: match
-  reference    firefox-156: Firefox 156-159 (without ffdhe groups): real Firefox 156.0.1 and 159.0.1 captures; 157 and 158 from the 157.0 and 158.0b5 betas (ClientHello capture and tls.browserleaks.com)
-  reference    firefox-quic: QUIC JA4 of real Firefox 155.0.1, 157.0 beta, 158.0b5 and 159.0.1 QUIC ClientHellos (157 to 159 also from quic.browserleaks.com)
+firefox -> firefox161-windows: match
+  reference    firefox-156: Firefox 156-161 (without ffdhe groups): real Firefox 156.0.1, 159.0.1, 160.0.1 and 161.0 captures; 157 and 158 from the 157.0 and 158.0b5 betas (ClientHello capture and tls.browserleaks.com)
+  reference    firefox-quic: QUIC JA4 of real Firefox 155.0.1, 157.0 beta, 158.0b5, 159.0.1, 160.0.1 and 161.0 QUIC ClientHellos (157 to 161 also from quic.browserleaks.com)
   service      https://tls.browserleaks.com/json
   http3        https://quic.browserleaks.com/?minify=1
   ja4          match        t13d1517h2_8daaf6152771_3cbfd9057e0d

@@ -23,17 +23,21 @@ const MAX_CACHED_HOSTS: usize = 10_000;
 
 const MAX_COMMON_NAME_LEN: usize = 64;
 
-fn write_ca_key_pem(key_path: &Path, key_pem: &[u8]) -> Result<(), Error> {
-    let dir = key_path
-        .parent()
-        .ok_or_else(|| Error::Proxy("CA key path has no parent directory".into(), None))?;
+pub(crate) fn write_private_file(key_path: &Path, key_pem: &[u8]) -> Result<(), Error> {
+    let dir = match key_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        Some(_) => Path::new("."),
+        None => {
+            return Err(Error::Proxy(
+                "file path has no parent directory".into(),
+                None,
+            ));
+        }
+    };
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let tmp_path = dir.join(format!(
-        "koon-ca-key.pem.tmp.{}.{unique}",
-        std::process::id()
-    ));
+    let tmp_path = dir.join(format!("koon-private.tmp.{}.{unique}", std::process::id()));
 
     #[cfg(unix)]
     {
@@ -117,7 +121,7 @@ impl CertAuthority {
             })?;
 
             std::fs::write(&cert_path, &cert_pem).map_err(Error::Io)?;
-            write_ca_key_pem(&key_path, &key_pem)?;
+            write_private_file(&key_path, &key_pem)?;
 
             (cert, key)
         };

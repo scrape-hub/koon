@@ -9,7 +9,6 @@ use std::time::Duration;
 pub use doc::render;
 pub use table::OPTIONS;
 
-#[cfg(feature = "doh")]
 use crate::dns::DohConfig;
 use crate::error::Error;
 use crate::profile::{BrowserProfile, ServerPadding};
@@ -287,6 +286,9 @@ pub struct Options {
     proxy: Option<String>,
     follow_redirects: Option<bool>,
     max_redirects: Option<u32>,
+    solve_challenges: Option<bool>,
+    early_hints: Option<bool>,
+    socks_http3: Option<bool>,
     cookie_jar: Option<bool>,
     on_request: Option<OnRequestHook>,
     on_response: Option<OnResponseHook>,
@@ -314,6 +316,9 @@ impl Options {
             proxy: None,
             follow_redirects: None,
             max_redirects: None,
+            solve_challenges: None,
+            early_hints: None,
+            socks_http3: None,
             cookie_jar: None,
             on_request: None,
             on_response: None,
@@ -387,6 +392,9 @@ impl Options {
             "headers" => self.headers = Some(check.headers(value)?),
             "follow_redirects" => self.follow_redirects = Some(check.bool(value)?),
             "max_redirects" => self.max_redirects = Some(check.count(value)?),
+            "solve_challenges" => self.solve_challenges = Some(check.bool(value)?),
+            "early_hints" => self.early_hints = Some(check.bool(value)?),
+            "socks_http3" => self.socks_http3 = Some(check.bool(value)?),
             "cookie_jar" => self.cookie_jar = Some(check.bool(value)?),
             "session_resumption" => self.connection.session_resumption = check.bool(value)?,
             "doh" => self.set_doh(&check, value)?,
@@ -395,7 +403,9 @@ impl Options {
             "on_response" => self.on_response = Some(check.response_hook(value)?),
             "on_redirect" => self.on_redirect = Some(check.redirect_hook(value)?),
             "retries" => self.connection.retries = check.count(value)?,
+            "resend_posts" => self.connection.resend_posts = check.bool(value)?,
             "locale" => self.connection.locale = Some(check.text(value)?),
+            "geoip" => self.connection.geoip = check.bool(value)?,
             "proxy_headers" => self.connection.proxy_headers = check.headers(value)?,
             "ip_version" => self.connection.ip_version = Some(check.ip_version(value)?),
             "resolve" => self.connection.resolve = check.texts(value)?,
@@ -416,19 +426,9 @@ impl Options {
         Ok(())
     }
 
-    #[cfg(feature = "doh")]
     fn set_doh(&mut self, check: &Check<'_>, value: Value) -> Result<(), OptionError> {
         self.connection.doh = Some(check.parsed::<DohConfig>(value)?);
         Ok(())
-    }
-
-    #[cfg(not(feature = "doh"))]
-    fn set_doh(&mut self, check: &Check<'_>, value: Value) -> Result<(), OptionError> {
-        check.text(value)?;
-        Err(invalid(format!(
-            "{} needs koon built with the doh feature",
-            check.key
-        )))
     }
 
     /// The timeout given, else the table's default for this scope; none for a request, which keeps
@@ -487,6 +487,15 @@ impl Options {
         }
         if let Some(max) = self.max_redirects {
             builder = builder.max_redirects(max);
+        }
+        if let Some(solve) = self.solve_challenges {
+            builder = builder.solve_challenges(solve);
+        }
+        if let Some(enabled) = self.early_hints {
+            builder = builder.early_hints(enabled);
+        }
+        if let Some(enabled) = self.socks_http3 {
+            builder = builder.socks_http3(enabled);
         }
         if let Some(enabled) = self.cookie_jar {
             builder = builder.cookie_jar(enabled);
@@ -595,7 +604,6 @@ impl Check<'_> {
                 if n > 9_007_199_254_740_992.0 {
                     return Err(invalid(format!("{} is too large: {n}", self.key)));
                 }
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 Ok(n as u64)
             }
             _ => Err(self.wrong_type(expected)),
@@ -612,7 +620,6 @@ impl Check<'_> {
     }
 
     fn seconds(&self, value: Value) -> Result<Duration, OptionError> {
-        #[allow(clippy::cast_precision_loss)]
         let secs = match value {
             Value::Int(n) => n as f64,
             Value::Float(n) => n,

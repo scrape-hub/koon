@@ -12,8 +12,10 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+
 [dependencies]
-koon-core = { path = "../core", features = ["doh"] }
+koon-core = { path = "../core" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "fs", "io-util", "time"] }
 clap = { version = "4", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

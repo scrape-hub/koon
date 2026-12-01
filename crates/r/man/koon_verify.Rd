@@ -16,6 +16,7 @@ koon_verify(
   doh = NULL,
   local_address = NULL,
   retries = NULL,
+  resend_posts = NULL,
   locale = NULL,
   proxy_headers = NULL,
   ip_version = NULL,
@@ -64,7 +65,18 @@ credentials and the hosts requested. Origins are still verified. Prefer
 
 \item{retries}{Automatic retries on transport errors. With \code{proxies}, each
 retry takes the next proxy. A request that may already have reached the
-server is retried only for idempotent methods. Default 0.}
+server is retried only if its method is idempotent or it has an
+\code{Idempotency-Key} header. For the resend browsers make when a reused
+connection drops a request, see \code{resend_posts}. Default 0.}
+
+\item{resend_posts}{Send a POST again on another connection when a reused
+HTTP/1.1 connection closes before the response, as Chrome and Firefox do.
+The same goes for PATCH and other non-idempotent methods. Usually the
+server closed the idle connection before the request arrived, but it may
+have handled it. Set to \code{FALSE}, such a request fails instead. It is still
+sent again if its upload broke off midway or if it has an \code{Idempotency-Key}
+or \code{X-Idempotency-Key} header. This resend does not count as one of the
+\code{retries}. Default \code{TRUE}.}
 
 \item{locale}{The user's language, such as \code{de-AT}, to match the proxy's
 country. The Accept-Language header becomes what the profile's browser

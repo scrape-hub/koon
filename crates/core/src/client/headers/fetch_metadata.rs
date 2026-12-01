@@ -2,7 +2,7 @@ use http::{Method, Uri};
 
 use super::order::host_header;
 use super::util::{is_get_or_head, page_url, remove, set};
-use super::{Family, Mode, RequestContext};
+use super::{Family, Mode, PageRequest, RequestContext};
 use crate::cookie::{CookieContext, CookieRules, SameSiteRules, ThirdPartyCookies, top_level_site};
 use crate::profile::{BrowserProfile, SafariLayout, SafariStack};
 use crate::util::same_site;
@@ -39,7 +39,12 @@ fn is_form_submission(method: &Method, content_type: Option<&str>) -> bool {
 }
 
 pub(super) fn navigate_mode(method: &Method, content_type: Option<&str>) -> Mode {
-    if is_form_submission(method, content_type) {
+    let plain = content_type
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("text/plain");
+    if is_form_submission(method, content_type) || (*method == Method::POST && plain) {
         Mode::FormNavigate
     } else {
         Mode::Navigate
@@ -67,17 +72,23 @@ pub(crate) fn cookie_context(
     uri: &Uri,
     cross_site_redirect: bool,
 ) -> CookieContext {
-    let top_level_navigation = context.navigation();
-    let page = context.page();
-    let same_site = context.initiator.as_deref().is_none_or(|initiator| {
-        if rules.same_site == SameSiteRules::Chromium {
-            compute_fetch_site(uri, initiator) != "cross-site"
-        } else {
-            page.as_ref()
-                .and_then(|page| Some(same_site(page.host()?, uri.host()?)))
-                .unwrap_or(false)
-        }
-    }) && !(cross_site_redirect && rules.same_site != SameSiteRules::Chromium);
+    let top_level_navigation = context.navigation() && context.frame.is_none();
+    let frame_top = context.frame.as_ref().and_then(|f| f.top_url());
+    let page = frame_top.clone().or_else(|| context.page());
+    let top_same_site = frame_top
+        .as_ref()
+        .is_none_or(|top| compute_fetch_site(uri, &top.to_string()) != "cross-site");
+    let same_site = top_same_site
+        && context.initiator.as_deref().is_none_or(|initiator| {
+            if rules.same_site == SameSiteRules::Chromium {
+                compute_fetch_site(uri, initiator) != "cross-site"
+            } else {
+                page.as_ref()
+                    .and_then(|page| Some(same_site(page.host()?, uri.host()?)))
+                    .unwrap_or(false)
+            }
+        })
+        && !(cross_site_redirect && rules.same_site != SameSiteRules::Chromium);
     let top_level = page
         .as_ref()
         .filter(|_| !top_level_navigation)
@@ -155,12 +166,20 @@ pub(super) fn apply_mode(
     fetch_site: Option<&str>,
     caller_sets_accept: bool,
     dest: Option<&str>,
+    page_request: PageRequest,
 ) {
     if let Some(site) = fetch_site {
         set(headers, "sec-fetch-site", site);
     }
     match mode {
-        Mode::Navigate => {}
+        Mode::Navigate => {
+            if dest.is_some_and(|d| d.eq_ignore_ascii_case("iframe")) {
+                remove(headers, "sec-fetch-user");
+                if family == Family::Firefox {
+                    set(headers, "priority", "u=4");
+                }
+            }
+        }
         Mode::FormNavigate => {
             if family == Family::Chromium && !headers.iter().any(|(k, _)| k == "cache-control") {
                 headers.push(("cache-control".into(), "max-age=0".into()));
@@ -181,7 +200,44 @@ pub(super) fn apply_mode(
                 Some(priority) => set(headers, "priority", priority),
                 None => remove(headers, "priority"),
             }
+            if let PageRequest::Xhr { sync } = page_request {
+                apply_xhr(headers, family, sync);
+            }
         }
+    }
+    if matches!(
+        page_request,
+        PageRequest::ScriptNavigation | PageRequest::Reload
+    ) {
+        remove(headers, "sec-fetch-user");
+    }
+    if page_request == PageRequest::Reload {
+        apply_reload(headers, family);
+    }
+}
+
+fn apply_xhr(headers: &mut Vec<(String, String)>, family: Family, sync: bool) {
+    match family {
+        Family::Chromium if sync => set(headers, "priority", "u=0, i"),
+        Family::Firefox => remove(headers, "priority"),
+        Family::Safari if sync => {
+            headers.retain(|(k, _)| !k.starts_with("sec-fetch-"));
+            set(headers, "priority", "u=5, i");
+        }
+        _ => {}
+    }
+}
+
+fn apply_reload(headers: &mut Vec<(String, String)>, family: Family) {
+    match family {
+        Family::Chromium | Family::Safari => {
+            headers.push(("cache-control".into(), "max-age=0".into()))
+        }
+        Family::Firefox => {
+            headers.push(("pragma".into(), "no-cache".into()));
+            headers.push(("cache-control".into(), "no-cache".into()));
+        }
+        _ => {}
     }
 }
 

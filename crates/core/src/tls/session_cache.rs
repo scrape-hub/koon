@@ -87,6 +87,11 @@ fn proxy_id(proxy: &Url) -> String {
 }
 
 pub fn is_session_key(key: &str) -> bool {
+    let key = match key.split_once('#') {
+        Some((key, partition)) if crate::client::partition::is_session_suffix(partition) => key,
+        Some(_) => return false,
+        None => key,
+    };
     let (origin, proxy) = match key.split_once('|') {
         Some((origin, proxy)) => (origin, Some(proxy)),
         None => (key, None),

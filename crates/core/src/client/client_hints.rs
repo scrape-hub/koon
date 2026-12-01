@@ -63,6 +63,14 @@ impl Hint {
         Self::PrefersReducedTransparency,
     ];
 
+    pub fn feature(self) -> String {
+        let header = self.header();
+        match header.strip_prefix("sec-ch-") {
+            Some(rest) => format!("ch-{rest}"),
+            None => format!("ch-{header}"),
+        }
+    }
+
     pub const fn header(self) -> &'static str {
         match self {
             Self::DeviceMemoryLegacy => "device-memory",
@@ -161,7 +169,6 @@ fn is_sf_token(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~:/".contains(c))
 }
 
-#[allow(clippy::cast_possible_truncation)]
 pub fn alps_accept_ch(data: &[u8], http3: bool) -> Vec<(String, String)> {
     const ACCEPT_CH: u64 = 0x89;
     let mut entries = Vec::new();
@@ -283,7 +290,6 @@ impl ClientHintsState {
         }
     }
 
-    #[allow(clippy::cast_possible_truncation)]
     pub fn farbling_index(&self, site: &str, n: usize) -> usize {
         let hash = site
             .bytes()
@@ -293,7 +299,6 @@ impl ClientHintsState {
         (hash % n as u64) as usize
     }
 
-    #[allow(clippy::cast_precision_loss)]
     fn random_multiplier(&self, host: &str) -> f64 {
         let hash = host
             .bytes()
@@ -326,7 +331,6 @@ fn spec_number(value: f64) -> String {
     }
 }
 
-#[allow(clippy::cast_possible_truncation)]
 fn blink_number(value: f32) -> String {
     let value = f64::from(value);
     if value == 0.0 {
@@ -342,7 +346,6 @@ fn blink_number(value: f32) -> String {
     }
 }
 
-#[allow(clippy::cast_precision_loss)]
 fn approximated_device_memory(mib: u64, android: bool) -> f32 {
     let lower = 1u64 << (63 - mib.leading_zeros());
     let upper = lower << 1;
@@ -355,7 +358,6 @@ fn approximated_device_memory(mib: u64, android: bool) -> f32 {
     (nearest as f32 / 1024.0).clamp(min, max)
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn css_viewport(
     (width, height): (u32, u32),
     ratio: f32,

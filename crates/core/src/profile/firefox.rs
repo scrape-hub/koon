@@ -42,7 +42,7 @@ impl Firefox {
         Ok(firefox_profile(major, os))
     }
 
-    /// Latest Firefox on the default OS (Windows): the profile the name `firefox` resolves to.
+    /// Latest Firefox on the default OS ([`super::DEFAULT_OS`]): the profile the name `firefox` resolves to.
     #[must_use]
     pub fn latest() -> BrowserProfile {
         firefox_profile(Self::LATEST_VERSION, super::DEFAULT_OS)

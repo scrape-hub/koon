@@ -114,12 +114,17 @@ pub enum BodyStream {
     Http1(Box<Http1Body>),
     Http2(Box<Http2Body>),
     Http3(Box<Http3Body>),
+    Prefixed(std::collections::VecDeque<Bytes>, Box<BodyStream>),
 }
 
 impl BodyStream {
     pub async fn next(&mut self) -> Result<Option<Bytes>, Error> {
         match self {
             Self::Empty => Ok(None),
+            Self::Prefixed(read, rest) => match read.pop_front() {
+                Some(chunk) => Ok(Some(chunk)),
+                None => Box::pin(rest.next()).await,
+            },
             Self::Http1(body) => {
                 let Http1Body { reader, state, .. } = body.as_mut();
                 if let Some(chunk) = reader.next_body_chunk(state).await? {
@@ -169,6 +174,12 @@ impl BodyStream {
             if total > max {
                 return Err(Error::ResponseTooLarge(max));
             }
+            if let (true, Some(declared)) = (
+                out.len() + chunk.len() > out.capacity(),
+                size_hint.filter(|n| *n <= max),
+            ) {
+                out.reserve_exact((declared as usize).saturating_sub(out.len()));
+            }
             out.extend_from_slice(&chunk);
         }
         Ok(out)
@@ -184,6 +195,7 @@ pub struct ResponseParts {
     pub connection_reused: bool,
     pub bytes_sent: u64,
     pub head_bytes: u64,
+    pub head_at: std::time::Instant,
     pub body: BodyStream,
 }
 

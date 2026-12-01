@@ -1,9 +1,12 @@
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+
 use std::time::{Duration, Instant};
 
 use http::Uri;
 
 use crate::error::Error;
+use crate::proxy::ProxyConfig;
 
 const BROKEN_INITIAL: Duration = Duration::from_secs(300);
 const BROKEN_MAX: Duration = Duration::from_secs(48 * 3600);
@@ -13,6 +16,7 @@ const MAX_ENTRIES: usize = 1000;
 pub(super) struct AltSvcEntry {
     pub(super) h3_port: u16,
     pub(super) expires: Instant,
+    pub(super) validated: bool,
 }
 
 struct Broken {
@@ -24,6 +28,18 @@ struct Broken {
 pub(super) struct AltSvcCache {
     entries: HashMap<(String, u16), AltSvcEntry>,
     broken: HashMap<(String, u16), Broken>,
+    socks_udp_refused: HashSet<String>,
+}
+
+pub(super) fn alt_origin<'a>(host: &'a str, proxy: Option<&ProxyConfig>) -> Cow<'a, str> {
+    match proxy {
+        None => Cow::Borrowed(host),
+        Some(proxy) => Cow::Owned(format!("{host}\u{1}{}", proxy.url_with_auth())),
+    }
+}
+
+pub(super) fn proxy_endpoint(proxy: &ProxyConfig) -> String {
+    format!("{}:{}", proxy.host(), proxy.port())
 }
 
 pub(super) fn make_room<K: Eq + std::hash::Hash + Clone, V>(
@@ -66,7 +82,18 @@ impl AltSvcCache {
     }
 
     pub(super) fn confirm(&mut self, host: &str, port: u16) {
-        self.broken.remove(&(host.to_string(), port));
+        let key = (host.to_string(), port);
+        self.broken.remove(&key);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.validated = true;
+        }
+    }
+
+    pub(super) fn refuse_socks_udp(&mut self, endpoint: String) {
+        if self.socks_udp_refused.len() >= MAX_ENTRIES {
+            self.socks_udp_refused.clear();
+        }
+        self.socks_udp_refused.insert(endpoint);
     }
 
     fn insert(&mut self, key: (String, u16), entry: AltSvcEntry) {
@@ -109,6 +136,19 @@ impl super::Client {
         self.profile.quic.as_ref().is_some_and(|quic| quic.alt_svc)
     }
 
+    pub(super) fn socks_h3(&self, proxy: Option<&ProxyConfig>) -> bool {
+        let Some(proxy) = proxy else {
+            return false;
+        };
+        cfg!(feature = "socks")
+            && self.socks_http3
+            && matches!(proxy.kind, crate::proxy::ProxyKind::Socks5)
+            && self.follows_alt_svc()
+            && !crate::util::lock_recover(&self.alt_svc)
+                .socks_udp_refused
+                .contains(&proxy_endpoint(proxy))
+    }
+
     pub(super) fn follows_https_rr(&self) -> bool {
         self.profile
             .quic
@@ -117,20 +157,23 @@ impl super::Client {
     }
 
     fn uses_doh(&self) -> bool {
-        #[cfg(feature = "doh")]
-        return self.doh_resolver.is_some();
-        #[cfg(not(feature = "doh"))]
-        false
+        self.doh_resolver.is_some()
     }
 
     pub(super) fn quic_stack_is_apple(&self) -> bool {
-        matches!(
-            self.profile.quic.as_ref().map(|q| q.stack),
-            Some(crate::quic::QuicStack::Apple)
-        )
+        self.quic_stack() == Some(crate::quic::QuicStack::Apple)
+    }
+
+    pub(super) fn quic_stack(&self) -> Option<crate::quic::QuicStack> {
+        self.profile.quic.as_ref().map(|q| q.stack)
     }
 
     pub(super) fn alt_svc_h3_port(&self, host: &str, port: u16) -> Option<u16> {
+        let (h3_port, validated) = self.alt_svc_alternative(host, port)?;
+        (validated || self.quic_stack() != Some(crate::quic::QuicStack::Neqo)).then_some(h3_port)
+    }
+
+    pub(super) fn alt_svc_alternative(&self, host: &str, port: u16) -> Option<(u16, bool)> {
         if self.h3_broken(host, port) {
             return None;
         }
@@ -139,7 +182,7 @@ impl super::Client {
             .entries
             .get(&(host.to_string(), port))
             .filter(|e| e.expires > Instant::now())
-            .map(|e| e.h3_port)
+            .map(|e| (e.h3_port, e.validated))
     }
 
     pub(super) fn h3_broken(&self, host: &str, port: u16) -> bool {
@@ -155,10 +198,12 @@ impl super::Client {
     }
 
     pub(super) fn record_alt_svc(&self, host: &str, port: u16, headers: &[(String, String)]) {
+        let mut advertised = false;
         for (name, value) in headers {
             if !name.eq_ignore_ascii_case("alt-svc") {
                 continue;
             }
+            advertised = true;
             #[allow(clippy::significant_drop_tightening)]
             let mut cache = crate::util::lock_recover(&self.alt_svc);
             let key = (host.to_string(), port);
@@ -181,9 +226,25 @@ impl super::Client {
                 let expires = Instant::now()
                     .checked_add(Duration::from_secs(max_age))
                     .unwrap_or_else(|| Instant::now() + Duration::from_secs(86400));
-                cache.insert(key, AltSvcEntry { h3_port, expires });
+                let validated = cache
+                    .entries
+                    .get(&key)
+                    .is_some_and(|e| e.h3_port == h3_port && e.validated);
+                cache.insert(
+                    key,
+                    AltSvcEntry {
+                        h3_port,
+                        expires,
+                        validated,
+                    },
+                );
                 return;
             }
+        }
+        if advertised {
+            crate::util::lock_recover(&self.alt_svc)
+                .entries
+                .remove(&(host.to_string(), port));
         }
     }
 }

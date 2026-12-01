@@ -4,6 +4,7 @@ mod server;
 
 #[cfg(feature = "test-util")]
 pub use ca::CertAuthority;
+pub(crate) use ca::write_private_file;
 pub(crate) use config::{ProxyConfig, ProxyKind, ProxyRotation};
 pub use server::{HeaderMode, ProxyServer, ProxyServerAuth, ProxyServerConfig};
 

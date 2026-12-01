@@ -161,7 +161,10 @@ impl ProxyServer {
     /// listen address cannot be bound, or it resolves to a non-loopback address and
     /// [`ProxyServerConfig::allow_non_loopback`] is not set.
     pub async fn start(config: ProxyServerConfig) -> Result<Self, Error> {
-        let ca_dir = config.ca_dir.map_or_else(default_ca_dir, PathBuf::from);
+        let ca_dir = match config.ca_dir {
+            Some(dir) => PathBuf::from(dir),
+            None => default_ca_dir()?,
+        };
         let ca = tokio::task::spawn_blocking(move || CertAuthority::load_or_generate(ca_dir))
             .await
             .map_err(|e| {
@@ -244,13 +247,16 @@ impl ProxyServer {
     }
 }
 
-fn default_ca_dir() -> PathBuf {
+fn default_ca_dir() -> Result<PathBuf, Error> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
-        .map_or_else(
-            || PathBuf::from(".koon/ca"),
-            |home| PathBuf::from(home).join(".koon").join("ca"),
-        )
+        .map(|home| PathBuf::from(home).join(".koon").join("ca"))
+        .ok_or_else(|| {
+            Error::InvalidArgument(
+                "no HOME or USERPROFILE to keep the CA in: set ca_dir".into(),
+                None,
+            )
+        })
 }
 
 struct Shared {
@@ -404,7 +410,10 @@ fn authorized(headers: &[(String, String)], auth: Option<&ProxyServerAuth>) -> b
     headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("proxy-authorization"))
-        .is_some_and(|(_, v)| v.trim() == expected)
+        .is_some_and(|(_, v)| {
+            let given = v.trim().as_bytes();
+            given.len() == expected.len() && btls::memcmp::eq(given, expected.as_bytes())
+        })
 }
 
 async fn write_auth_required<S: AsyncWrite + Unpin>(stream: &mut S) -> Result<(), Error> {
@@ -955,7 +964,9 @@ fn check_listen_addrs(addrs: &[SocketAddr], allow_non_loopback: bool) -> Result<
     match addrs.iter().find(|addr| !addr.ip().is_loopback()) {
         Some(addr) if !allow_non_loopback => Err(Error::Proxy(
             format!(
-                "refusing to listen on non-loopback address {addr}: an unauthenticated MITM proxy \n                 on a reachable interface is an open relay. Set `allow_non_loopback` (and \n                 consider `auth`) to opt in."
+                "refusing to listen on non-loopback address {addr}: an unauthenticated MITM proxy \
+                 on a reachable interface is an open relay. Set `allow_non_loopback` (and \
+                 consider `auth`) to opt in."
             ),
             None,
         )),

@@ -11,7 +11,6 @@ use koon_core::{
     decode_body_text, parse_method, BrowserProfile, Client, CookieParams, HttpResponse, Multipart,
     PartitionKey, RequestOptions, WsMessage,
 };
-use std::borrow::Cow;
 use std::os::raw::{c_int, c_void};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -415,9 +414,7 @@ fn cookie(index: usize, get: impl Fn(&str) -> RResult<Option<Robj>>) -> RResult<
         secure: flag("secure")?.unwrap_or(false),
         same_site: text("sameSite")?,
         host_only: flag("hostOnly")?,
-        partition_key: if flag("partitionKeyOpaque")? == Some(true) {
-            Some(PartitionKey::Opaque)
-        } else {
+        partition_key: {
             let key = get("partitionKey")?;
             let (site, ancestor) = match key.as_ref().map(List::try_from) {
                 Some(Ok(object)) => (
@@ -432,10 +429,7 @@ fn cookie(index: usize, get: impl Fn(&str) -> RResult<Option<Robj>>) -> RResult<
             let ancestor = ancestor
                 .map_or(Ok(None), |x| Option::<bool>::try_from(&x))
                 .map_err(|_| invalid("hasCrossSiteAncestor", "TRUE or FALSE"))?;
-            site.map(|top_level_site| PartitionKey::Site {
-                top_level_site,
-                cross_site_ancestor: ancestor.unwrap_or(false),
-            })
+            PartitionKey::from_export(site, ancestor, flag("partitionKeyOpaque")? == Some(true))
         },
     })
 }
@@ -443,7 +437,23 @@ fn cookie(index: usize, get: impl Fn(&str) -> RResult<Option<Robj>>) -> RResult<
 fn headers_data_frame(headers: &[(String, String)]) -> Robj {
     let names: Vec<&str> = headers.iter().map(|(n, _)| n.as_str()).collect();
     let values: Vec<&str> = headers.iter().map(|(_, v)| v.as_str()).collect();
-    data_frame!(name = names, value = values)
+    data_frame([("name", names.into()), ("value", values.into())])
+}
+
+/// The data frame `data.frame()` returns for `columns` (all of one length),
+/// built directly: calling `data.frame()` costs more than a request itself.
+fn data_frame<const N: usize>(columns: [(&str, Robj); N]) -> Robj {
+    let rows = columns.first().map_or(0, |(_, column)| column.len());
+    let rows = i32::try_from(rows).unwrap_or(i32::MAX);
+    let (names, values): (Vec<&str>, Vec<Robj>) = columns.into_iter().unzip();
+    let mut frame: Robj = List::from_names_and_values(names, values)
+        .expect("one name per column")
+        .into();
+    frame
+        .set_class(["data.frame"])
+        .and_then(|frame| frame.set_attrib(row_names_symbol(), vec![i32::MIN, -rows]))
+        .expect("a list takes a class and row names");
+    frame
 }
 
 /// Media types whose bodies are never text.
@@ -471,15 +481,156 @@ fn is_binary_media_type(content_type: &str) -> bool {
         )
 }
 
-/// The body as text, decoded with the Content-Type charset. `None` for a
-/// binary body: a binary media type, or a NUL character, which an R string
-/// cannot hold.
-fn body_text<'a>(body: &'a [u8], content_type: Option<&str>) -> Option<Cow<'a, str>> {
+/// Whether the body is text: not a binary media type and without a NUL
+/// character, which an R string cannot hold.
+fn body_is_text(body: &[u8], content_type: Option<&str>) -> bool {
     if content_type.is_some_and(is_binary_media_type) {
-        return None;
+        return false;
     }
-    let text = decode_body_text(body, content_type);
-    (!text.contains('\0')).then_some(text)
+    !body.contains(&0) || !decode_body_text(body, content_type).contains('\0')
+}
+
+mod lazy_text {
+    use extendr_api::{GetSexp, SEXP};
+    use koon_core::decode_body_text;
+    use std::ffi::CStr;
+    use std::os::raw::{c_char, c_int, c_uint, c_void};
+    use std::sync::OnceLock;
+
+    const STRSXP: c_uint = 16;
+    const VECSXP: c_uint = 19;
+    const CE_UTF8: c_int = 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AltClass {
+        ptr: SEXP,
+    }
+
+    #[allow(improper_ctypes)]
+    extern "C" {
+        fn R_make_altstring_class(
+            cname: *const c_char,
+            pname: *const c_char,
+            info: *mut c_void,
+        ) -> AltClass;
+        fn R_set_altrep_Length_method(
+            cls: AltClass,
+            fun: Option<unsafe extern "C" fn(SEXP) -> isize>,
+        );
+        fn R_set_altvec_Dataptr_method(
+            cls: AltClass,
+            fun: Option<unsafe extern "C" fn(SEXP, c_int) -> *mut c_void>,
+        );
+        fn R_set_altvec_Dataptr_or_null_method(
+            cls: AltClass,
+            fun: Option<unsafe extern "C" fn(SEXP) -> *const c_void>,
+        );
+        fn R_set_altstring_Elt_method(
+            cls: AltClass,
+            fun: Option<unsafe extern "C" fn(SEXP, isize) -> SEXP>,
+        );
+        fn R_new_altrep(cls: AltClass, data1: SEXP, data2: SEXP) -> SEXP;
+        fn R_altrep_data1(x: SEXP) -> SEXP;
+        fn R_altrep_data2(x: SEXP) -> SEXP;
+        fn Rf_allocVector(kind: c_uint, len: isize) -> SEXP;
+        fn Rf_protect(x: SEXP) -> SEXP;
+        fn Rf_unprotect(n: c_int);
+        fn Rf_xlength(x: SEXP) -> isize;
+        fn Rf_mkCharLenCE(s: *const c_char, len: c_int, enc: c_int) -> SEXP;
+        fn TYPEOF(x: SEXP) -> c_uint;
+        fn RAW(x: SEXP) -> *mut u8;
+        fn VECTOR_ELT(x: SEXP, i: isize) -> SEXP;
+        fn SET_VECTOR_ELT(x: SEXP, i: isize, v: SEXP) -> SEXP;
+        fn STRING_ELT(x: SEXP, i: isize) -> SEXP;
+        fn SET_STRING_ELT(x: SEXP, i: isize, v: SEXP);
+        fn STRING_PTR_RO(x: SEXP) -> *const SEXP;
+        fn R_CHAR(x: SEXP) -> *const c_char;
+    }
+
+    fn class() -> AltClass {
+        static CLASS: OnceLock<usize> = OnceLock::new();
+        let ptr = *CLASS.get_or_init(|| unsafe {
+            let cls = R_make_altstring_class(
+                c"koon_lazy_text".as_ptr(),
+                c"koon".as_ptr(),
+                std::ptr::null_mut(),
+            );
+            R_set_altrep_Length_method(cls, Some(length));
+            R_set_altvec_Dataptr_method(cls, Some(dataptr));
+            R_set_altvec_Dataptr_or_null_method(cls, Some(dataptr_or_null));
+            R_set_altstring_Elt_method(cls, Some(elt));
+            cls.ptr as usize
+        });
+        AltClass { ptr: ptr as SEXP }
+    }
+
+    unsafe extern "C" fn length(_x: SEXP) -> isize {
+        1
+    }
+
+    /// The decoded string as a character vector, made on the first call.
+    unsafe fn decoded(x: SEXP) -> SEXP {
+        let state = R_altrep_data2(x);
+        let cached = VECTOR_ELT(state, 1);
+        if TYPEOF(cached) == STRSXP {
+            return cached;
+        }
+        let raw = R_altrep_data1(x);
+        let body = std::slice::from_raw_parts(RAW(raw), Rf_xlength(raw) as usize);
+        let content_type = VECTOR_ELT(state, 0);
+        let content_type = (TYPEOF(content_type) == STRSXP)
+            .then(|| CStr::from_ptr(R_CHAR(STRING_ELT(content_type, 0))).to_string_lossy());
+        let text = decode_body_text(body, content_type.as_deref());
+        let vector = Rf_protect(Rf_allocVector(STRSXP, 1));
+        SET_STRING_ELT(
+            vector,
+            0,
+            Rf_mkCharLenCE(text.as_ptr().cast(), text.len() as c_int, CE_UTF8),
+        );
+        SET_VECTOR_ELT(state, 1, vector);
+        Rf_unprotect(1);
+        vector
+    }
+
+    unsafe extern "C" fn elt(x: SEXP, _i: isize) -> SEXP {
+        STRING_ELT(decoded(x), 0)
+    }
+
+    unsafe extern "C" fn dataptr(x: SEXP, _writable: c_int) -> *mut c_void {
+        STRING_PTR_RO(decoded(x)) as *mut c_void
+    }
+
+    unsafe extern "C" fn dataptr_or_null(x: SEXP) -> *const c_void {
+        let cached = VECTOR_ELT(R_altrep_data2(x), 1);
+        if TYPEOF(cached) == STRSXP {
+            STRING_PTR_RO(cached).cast()
+        } else {
+            std::ptr::null()
+        }
+    }
+
+    /// A lazy string over `body`, a raw vector that stays referenced.
+    pub fn new(body: &extendr_api::Robj, content_type: Option<&str>) -> extendr_api::Robj {
+        let content_type = content_type.map_or_else(|| ().into(), extendr_api::Robj::from);
+        unsafe {
+            let state = Rf_protect(Rf_allocVector(VECSXP, 2));
+            SET_VECTOR_ELT(state, 0, content_type.get());
+            let text = R_new_altrep(class(), body.get(), state);
+            Rf_unprotect(1);
+            extendr_api::Robj::from_sexp(text)
+        }
+    }
+}
+
+/// `text` of a response: NULL for a binary body, else a string decoded from
+/// `body_robj` (a raw vector holding `body`) when first read.
+fn lazy_text(body_robj: &Robj, body: &[u8], content_type: Option<&str>) -> Robj {
+    if body_is_text(body, content_type) {
+        lazy_text::new(body_robj, content_type)
+    } else {
+        ().into()
+    }
 }
 
 fn string_or_null(value: Option<&str>) -> Robj {
@@ -492,7 +643,8 @@ fn response_to_list(resp: HttpResponse) -> List {
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
         .map(|(_, v)| v.as_str());
-    let text = string_or_null(body_text(&resp.body, content_type).as_deref());
+    let body: Robj = Raw::from_bytes(&resp.body).into();
+    let text = lazy_text(&body, &resp.body, content_type);
     let content_type = string_or_null(content_type);
     list!(
         status = resp.status as i32,
@@ -500,7 +652,7 @@ fn response_to_list(resp: HttpResponse) -> List {
         ok = (200..300).contains(&resp.status),
         version = resp.version.as_str(),
         url = resp.url.as_str(),
-        body = Raw::from_bytes(&resp.body),
+        body = body,
         text = text,
         content_type = content_type,
         headers = headers_data_frame(&resp.headers),
@@ -511,6 +663,84 @@ fn response_to_list(resp: HttpResponse) -> List {
         connection_reused = resp.connection_reused,
         remote_address = string_or_null(resp.remote_address.as_deref()),
         blocked_by = string_or_null(resp.blocked_by())
+    )
+}
+
+/// A response on its way to R: its body read by the request task, or left
+/// for the R thread to read into a raw vector of `usize` bytes.
+enum Received {
+    Buffered(koon_core::StreamingResponse, Vec<u8>),
+    Direct(koon_core::StreamingResponse, usize),
+}
+
+/// Reads the body of `response` on the R thread into a raw vector of `len`
+/// bytes, interruptibly; a body shorter than announced is cut to what came.
+fn read_into_raw(
+    mut response: koon_core::StreamingResponse,
+    len: usize,
+) -> RResult<(koon_core::StreamingResponse, Robj)> {
+    let mut raw = Robj::alloc_vector(extendr_api::rtype_to_sxp(Rtype::Raw), len);
+    let mut filled = 0;
+    let mut next_check = Instant::now() + INTERRUPT_POLL;
+    loop {
+        let step = runtime().block_on(async {
+            tokio::select! {
+                chunk = response.next_chunk_by_deadline() => Some(chunk),
+                () = tokio::time::sleep_until(next_check.into()) => None,
+            }
+        });
+        match step {
+            Some(None) => break,
+            Some(Some(chunk)) => {
+                let chunk = chunk?;
+                let out = raw.as_raw_slice_mut().expect("a raw vector");
+                let Some(dst) = out.get_mut(filled..filled + chunk.len()) else {
+                    return Err(RError::internal(
+                        "the body is longer than its Content-Length",
+                    ));
+                };
+                dst.copy_from_slice(&chunk);
+                filled += chunk.len();
+            }
+            None => {}
+        }
+        if Instant::now() >= next_check {
+            if interrupt_pending() {
+                return Err(RError::Interrupt);
+            }
+            next_check = Instant::now() + INTERRUPT_POLL;
+        }
+    }
+    if filled < len {
+        let head = raw.as_raw_slice().expect("a raw vector")[..filled].to_vec();
+        raw = Raw::from_bytes(&head).into();
+    }
+    Ok((response, raw))
+}
+
+/// The response list of a streamed response whose body is `body_robj`, a raw
+/// vector holding `body`.
+fn streamed_to_list(response: &koon_core::StreamingResponse, body_robj: Robj, body: &[u8]) -> List {
+    let content_type = koon_core::header_value(&response.headers, "content-type");
+    let text = lazy_text(&body_robj, body, content_type);
+    let blocked_by = koon_core::blocked_by(response.status, &response.headers, body, &response.url);
+    list!(
+        status = response.status as i32,
+        status_code = response.status as i32,
+        ok = (200..300).contains(&response.status),
+        version = response.version.as_str(),
+        url = response.url.as_str(),
+        body = body_robj,
+        text = text,
+        content_type = string_or_null(content_type),
+        headers = headers_data_frame(&response.headers),
+        request_headers = headers_data_frame(&response.request_headers),
+        bytes_sent = response.bytes_sent() as f64,
+        bytes_received = response.bytes_received() as f64,
+        tls_resumed = response.tls_resumed,
+        connection_reused = response.connection_reused,
+        remote_address = string_or_null(response.remote_address.as_deref()),
+        blocked_by = string_or_null(blocked_by)
     )
 }
 
@@ -811,10 +1041,25 @@ impl Koon {
         let url = string(&url, "url")?;
         let body = self::body(&body)?;
         let (read, callbacks) = read_options(Scope::Request, &options)?;
-        let response = self.run(read, callbacks, move |client, options| async move {
-            client.send(method, &url, body, options).await
+        let received = self.run(read, callbacks, move |client, options| async move {
+            let head = method.as_str() == "HEAD";
+            let mut response = client.send_streaming(method, &url, body, options).await?;
+            if let Some(len) = response.direct_body_len(head) {
+                return Ok(Received::Direct(response, len));
+            }
+            let body = response.collect_decoded().await?;
+            Ok(Received::Buffered(response, body))
         })?;
-        Ok(response_to_list(response))
+        Ok(match received {
+            Received::Buffered(response, body) => {
+                streamed_to_list(&response, Raw::from_bytes(&body).into(), &body)
+            }
+            Received::Direct(response, len) => {
+                let (response, raw) = read_into_raw(response, len)?;
+                let bytes = raw.as_raw_slice().unwrap_or_default();
+                streamed_to_list(&response, raw.clone(), bytes)
+            }
+        })
     }
 
     /// Send a multipart/form-data POST; `$post_multipart()` in R/koon.R
@@ -894,20 +1139,32 @@ impl Koon {
     /// of `cookies`, 1-based), `name` and `reason`.
     fn set_cookies(&self, cookies: Robj) -> RResult<Robj> {
         let skipped = self.client.set_cookie_params(cookie_params(&cookies)?)?;
-        Ok(data_frame!(
-            index = skipped
-                .iter()
-                .map(|s| i32::try_from(s.index + 1).unwrap_or(i32::MAX))
-                .collect::<Vec<i32>>(),
-            name = skipped
-                .iter()
-                .map(|s| s.name.as_str())
-                .collect::<Vec<&str>>(),
-            reason = skipped
-                .iter()
-                .map(|s| s.reason.as_str())
-                .collect::<Vec<&str>>()
-        ))
+        Ok(data_frame([
+            (
+                "index",
+                skipped
+                    .iter()
+                    .map(|s| i32::try_from(s.index + 1).unwrap_or(i32::MAX))
+                    .collect::<Vec<i32>>()
+                    .into(),
+            ),
+            (
+                "name",
+                skipped
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<&str>>()
+                    .into(),
+            ),
+            (
+                "reason",
+                skipped
+                    .iter()
+                    .map(|s| s.reason.as_str())
+                    .collect::<Vec<&str>>()
+                    .into(),
+            ),
+        ]))
     }
 
     /// Every stored cookie as a data frame with Playwright's field names,
@@ -921,30 +1178,52 @@ impl Koon {
         let mut partition_key = Strings::new(cookies.len());
         for (i, c) in cookies.iter().enumerate() {
             same_site.set_elt(i, Rstr::from(c.same_site.clone()));
-            let site = match &c.partition_key {
-                Some(PartitionKey::Site { top_level_site, .. }) => Some(top_level_site.clone()),
-                _ => None,
-            };
-            partition_key.set_elt(i, Rstr::from(site));
+            let site = c
+                .partition_key
+                .as_ref()
+                .and_then(PartitionKey::top_level_site);
+            partition_key.set_elt(i, Rstr::from(site.map(String::from)));
         }
-        data_frame!(
-            name = text(|c| Some(&c.name)),
-            value = text(|c| Some(&c.value)),
-            domain = text(|c| c.domain.as_deref()),
-            path = text(|c| c.path.as_deref()),
-            expires = cookies
-                .iter()
-                .map(|c| c.expires.unwrap_or(-1.0))
-                .collect::<Vec<f64>>(),
-            httpOnly = cookies.iter().map(|c| c.http_only).collect::<Vec<bool>>(),
-            secure = cookies.iter().map(|c| c.secure).collect::<Vec<bool>>(),
-            sameSite = same_site,
-            hostOnly = cookies
-                .iter()
-                .map(|c| c.host_only.unwrap_or(false))
-                .collect::<Vec<bool>>(),
-            partitionKey = partition_key
-        )
+        data_frame([
+            ("name", text(|c| Some(&c.name)).into()),
+            ("value", text(|c| Some(&c.value)).into()),
+            ("domain", text(|c| c.domain.as_deref()).into()),
+            ("path", text(|c| c.path.as_deref()).into()),
+            (
+                "expires",
+                cookies
+                    .iter()
+                    .map(|c| c.expires.unwrap_or(-1.0))
+                    .collect::<Vec<f64>>()
+                    .into(),
+            ),
+            (
+                "httpOnly",
+                cookies
+                    .iter()
+                    .map(|c| c.http_only)
+                    .collect::<Vec<bool>>()
+                    .into(),
+            ),
+            (
+                "secure",
+                cookies
+                    .iter()
+                    .map(|c| c.secure)
+                    .collect::<Vec<bool>>()
+                    .into(),
+            ),
+            ("sameSite", same_site.into()),
+            (
+                "hostOnly",
+                cookies
+                    .iter()
+                    .map(|c| c.host_only.unwrap_or(false))
+                    .collect::<Vec<bool>>()
+                    .into(),
+            ),
+            ("partitionKey", partition_key.into()),
+        ])
     }
 
     fn export_profile(&self) -> RResult<String> {

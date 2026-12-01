@@ -2,7 +2,64 @@ use http::{Method, Uri};
 
 use super::fetch_metadata::{detect_mode, fetch_site, navigate_mode, serialized_origin};
 use super::util::{header_value, is_get_or_head, merge_caller_headers, page_url};
-use super::{Family, Mode};
+use super::{Family, Mode, PageRequest};
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Frame {
+    pub(crate) initiator: Option<String>,
+    pub(crate) top: Option<String>,
+    pub(crate) credentials: Credentials,
+    pub(crate) hints: Option<Vec<String>>,
+    pub(crate) worker: bool,
+    pub(crate) priority: Option<String>,
+    pub(crate) navigation: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(dead_code)]
+pub(crate) enum Credentials {
+    #[default]
+    Include,
+    SameOrigin,
+    Omit,
+}
+
+impl Frame {
+    pub(crate) fn partition(&self, url: &Uri) -> crate::client::partition::Partition {
+        use crate::client::partition::{Partition, site_of};
+        let parse = |s: &str| s.parse::<Uri>().ok();
+        let top_site = self
+            .top
+            .as_deref()
+            .and_then(parse)
+            .map_or_else(|| site_of(url), |top| site_of(&top));
+        let frame_site = if self.navigation {
+            site_of(url)
+        } else {
+            self.initiator
+                .as_deref()
+                .and_then(parse)
+                .map_or_else(|| top_site.clone(), |initiator| site_of(&initiator))
+        };
+        let cross_site = frame_site != top_site;
+        Partition::new(top_site, cross_site, !self.sends_cookies(url))
+    }
+
+    pub(crate) fn sends_cookies(&self, uri: &Uri) -> bool {
+        match self.credentials {
+            Credentials::Include => true,
+            Credentials::Omit => false,
+            Credentials::SameOrigin => self
+                .initiator
+                .as_deref()
+                .is_some_and(|initiator| initiator == serialized_origin(uri)),
+        }
+    }
+
+    pub(crate) fn top_url(&self) -> Option<Uri> {
+        self.top.as_deref().and_then(|t| t.parse().ok())
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RequestContext {
@@ -13,6 +70,8 @@ pub struct RequestContext {
     pub(super) element_cors: bool,
     pub(super) redirected: bool,
     pub(super) origin_from_redirect: bool,
+    pub(super) page_request: PageRequest,
+    pub(crate) frame: Option<std::sync::Arc<Frame>>,
 }
 
 impl RequestContext {
@@ -24,6 +83,29 @@ impl RequestContext {
         request: &[(String, String)],
         redirect_chain: &[Uri],
         mode: Option<Mode>,
+    ) -> Self {
+        Self::new_in(
+            family,
+            method,
+            uri,
+            client,
+            request,
+            redirect_chain,
+            mode,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_in(
+        family: Family,
+        method: &Method,
+        uri: &Uri,
+        client: &[(String, String)],
+        request: &[(String, String)],
+        redirect_chain: &[Uri],
+        mode: Option<Mode>,
+        frame: Option<std::sync::Arc<Frame>>,
     ) -> Self {
         let caller = merge_caller_headers(client, request);
         let caller_value = |name: &str| header_value(&caller, name);
@@ -40,9 +122,14 @@ impl RequestContext {
                 caller_value("accept"),
             ),
         };
-        let referer_origin = caller_value("referer")
-            .and_then(page_url)
-            .map(|page| serialized_origin(&page));
+        let referer_origin = frame
+            .as_ref()
+            .and_then(|f| f.initiator.clone())
+            .or_else(|| {
+                caller_value("referer")
+                    .and_then(page_url)
+                    .map(|page| serialized_origin(&page))
+            });
         let element_cors = family == Family::Chromium
             && caller_value("sec-fetch-mode").is_some_and(|m| m.eq_ignore_ascii_case("cors"))
             && caller_value("sec-fetch-dest").is_some_and(|d| !d.eq_ignore_ascii_case("empty"));
@@ -85,7 +172,14 @@ impl RequestContext {
             element_cors,
             redirected: !redirect_chain.is_empty(),
             origin_from_redirect,
+            page_request: PageRequest::Caller,
+            frame,
         }
+    }
+
+    pub(crate) fn with_page_request(mut self, page_request: PageRequest) -> Self {
+        self.page_request = page_request;
+        self
     }
 
     pub(crate) fn mode(&self) -> Mode {

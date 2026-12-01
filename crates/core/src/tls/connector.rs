@@ -27,6 +27,9 @@ unsafe extern "C" {
         settings_len: usize,
     ) -> std::ffi::c_int;
 
+    fn CRYPTO_BUFFER_POOL_new() -> *mut std::ffi::c_void;
+    fn SSL_CTX_set0_buffer_pool(ctx: *mut std::ffi::c_void, pool: *mut std::ffi::c_void);
+
     fn SSL_CTX_set1_requested_trust_anchors(
         ctx: *mut std::ffi::c_void,
         ids: *const u8,
@@ -198,16 +201,52 @@ pub fn apply_fingerprint(builder: &mut SslContextBuilder, config: &TlsConfig) ->
         root_store::load(builder)?;
         builder.set_async_default_verify(spawn_verification);
     }
+    unsafe {
+        SSL_CTX_set0_buffer_pool(
+            builder.as_ptr() as *mut std::ffi::c_void,
+            certificate_pool() as *mut std::ffi::c_void,
+        );
+    }
     super::keylog::install(builder);
     Ok(())
 }
 
+fn certificate_pool() -> usize {
+    static POOL: OnceLock<usize> = OnceLock::new();
+    *POOL.get_or_init(|| unsafe { CRYPTO_BUFFER_POOL_new() } as usize)
+}
+
+const VERIFY_THREADS: usize = 2;
+
 fn spawn_verification(job: btls::ssl::VerifyJob) {
-    match tokio::runtime::Handle::try_current() {
-        Ok(runtime) => {
-            runtime.spawn_blocking(job);
+    if tokio::runtime::Handle::try_current().is_err() {
+        job();
+        return;
+    }
+    static QUEUE: OnceLock<std::sync::mpsc::Sender<btls::ssl::VerifyJob>> = OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::channel::<btls::ssl::VerifyJob>();
+        let receiver = std::sync::Arc::new(std::sync::Mutex::new(receiver));
+        for n in 0..VERIFY_THREADS {
+            let receiver = receiver.clone();
+            std::thread::Builder::new()
+                .name(format!("koon-verify-{n}"))
+                .spawn(move || {
+                    loop {
+                        let job = match receiver.lock() {
+                            Ok(receiver) => receiver.recv(),
+                            Err(_) => return,
+                        };
+                        let Ok(job) = job else { return };
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    }
+                })
+                .expect("failed to start a certificate verifier thread");
         }
-        Err(_) => job(),
+        sender
+    });
+    if let Err(std::sync::mpsc::SendError(job)) = queue.send(job) {
+        job();
     }
 }
 

@@ -41,7 +41,7 @@ impl Opera {
         Ok(opera_profile(row, os, trust_anchor_ids))
     }
 
-    /// Latest Opera on the default OS (Windows): the profile the name `opera` resolves to.
+    /// Latest Opera on the default OS ([`super::DEFAULT_OS`]): the profile the name `opera` resolves to.
     #[must_use]
     pub fn latest() -> BrowserProfile {
         let row = last_row(OPERA_CHROMIUM);

@@ -11,20 +11,21 @@ keywords = ["tls-fingerprint", "browser-impersonation", "anti-bot", "web-scrapin
 categories = ["web-programming::http-client", "network-programming"]
 
 [features]
-default = ["socks", "doh"]
+default = ["socks"]
 socks = ["dep:tokio-socks"]
-doh = ["dep:hickory-proto", "dep:hickory-resolver"]
+doh = []
 test-util = []
 
 [dependencies]
-btls = { git = "https://github.com/scrape-hub/btls.git", tag = "koon-2.0.0" }
-tokio-btls = { git = "https://github.com/scrape-hub/btls.git", tag = "koon-2.0.0" }
-quinn-btls = { git = "https://github.com/scrape-hub/btls.git", tag = "koon-2.0.0" }
+memchr = "2"
+btls = { git = "https://github.com/scrape-hub/btls.git", tag = "koon-2.3.0" }
+tokio-btls = { git = "https://github.com/scrape-hub/btls.git", tag = "koon-2.3.0" }
+quinn-btls = { git = "https://github.com/scrape-hub/btls.git", tag = "koon-2.3.0" }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio"] }
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 
-http2 = { git = "https://github.com/scrape-hub/http2.git", tag = "koon-1.0.0", features = ["unstable"] }
+http2 = { git = "https://github.com/scrape-hub/http2.git", tag = "koon-2.3.0", features = ["unstable"] }
 
 http = "1"
 bytes = "1"
@@ -47,10 +48,10 @@ httparse = "1"
 tungstenite = "0.24"
 tokio-tungstenite = { version = "0.24", default-features = false }
 
-futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 
-hickory-proto = { version = "0.25", optional = true }
-hickory-resolver = { version = "0.25", optional = true, default-features = false, features = [
+hickory-proto = "0.25"
+hickory-resolver = { version = "0.25", default-features = false, features = [
     "system-config",
     "tokio",
 ] }
@@ -67,12 +68,19 @@ psl = "2"
 thiserror = "2"
 lru = "0.16"
 
+tar = { version = "0.4", optional = true, default-features = false }
+lzma-rs = { version = "0.3", optional = true }
+
 [lints]
 workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
 tempfile = "3"
-hickory-proto = "0.25"
 toml = "0.9"
 koon-core = { path = ".", features = ["test-util"] }

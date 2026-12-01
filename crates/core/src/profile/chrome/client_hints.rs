@@ -2,7 +2,7 @@ use crate::profile::{Os, UaClientHints};
 
 use super::headers::{BrandListKind, chromium_brand_list};
 
-pub(super) use crate::profile::releases::CHROME_FULL_VERSIONS;
+pub(super) use crate::profile::releases::{CHROME_DEFAULT_MAJOR, CHROME_FULL_VERSIONS};
 
 pub(super) fn full_version_for_os(versions: [&'static str; 4], os: Os) -> &'static str {
     let platform = match os {
@@ -40,8 +40,8 @@ impl Device {
 
 pub const WINDOWS_DEVICE: Device = Device {
     memory_mib: 32 * 1024,
-    pixel_ratio: 1.18,
-    viewport_px: (1249, 1261),
+    pixel_ratio: 1.0,
+    viewport_px: (929, 917),
 };
 
 pub const MACOS_DEVICE: Device = Device {
@@ -51,9 +51,9 @@ pub const MACOS_DEVICE: Device = Device {
 };
 
 pub(super) const LINUX_DEVICE: Device = Device {
-    memory_mib: 9944,
+    memory_mib: 32 * 1024,
     pixel_ratio: 1.0,
-    viewport_px: (1265, 1333),
+    viewport_px: (913, 887),
 };
 
 pub const ANDROID_DEVICE: Device = Device {

@@ -22,6 +22,15 @@ pub(crate) struct ProxyAuth {
 }
 
 impl ProxyConfig {
+    pub fn url_with_auth(&self) -> String {
+        let mut url = self.url.clone();
+        if let Some(auth) = &self.auth {
+            let _ = url.set_username(&auth.username);
+            let _ = url.set_password(Some(&auth.password));
+        }
+        url.to_string()
+    }
+
     pub fn parse(proxy_url: &str) -> Result<Self, crate::Error> {
         let url = Url::parse(proxy_url).map_err(|e| {
             let message = format!("Invalid proxy URL: {e}");

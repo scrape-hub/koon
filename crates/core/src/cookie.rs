@@ -312,6 +312,16 @@ impl CookieJar {
         headers: &[(String, String)],
         context: &CookieContext,
     ) {
+        self.store_in(url, headers, context, false);
+    }
+
+    fn store_in(
+        &mut self,
+        url: &Uri,
+        headers: &[(String, String)],
+        context: &CookieContext,
+        from_script: bool,
+    ) {
         let mut set_cookies = headers
             .iter()
             .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
@@ -339,6 +349,9 @@ impl CookieJar {
             if !secure_origin && self.shadows_secure_cookie(&cookie) {
                 continue;
             }
+            if from_script && self.replaces_http_only(&cookie) {
+                continue;
+            }
             self.set(cookie);
             stored = true;
         }
@@ -346,6 +359,17 @@ impl CookieJar {
         if stored {
             self.prune();
         }
+    }
+
+    fn replaces_http_only(&self, cookie: &Cookie) -> bool {
+        self.cookies.iter().any(|stored| {
+            stored.http_only
+                && stored.name == cookie.name
+                && stored.domain == cookie.domain
+                && stored.path == cookie.path
+                && stored.host_only == cookie.host_only
+                && stored.partition_key == cookie.partition_key
+        })
     }
 
     fn shadows_secure_cookie(&self, cookie: &Cookie) -> bool {
@@ -360,6 +384,10 @@ impl CookieJar {
 
     pub(crate) fn prune(&mut self) {
         self.remove_expired();
+
+        if self.cookies.len() <= MAX_COOKIES_PER_DOMAIN {
+            return;
+        }
 
         let mut excess: HashMap<&str, usize> = HashMap::new();
         for cookie in &self.cookies {
@@ -407,9 +435,19 @@ impl CookieJar {
     }
 
     pub(crate) fn cookie_header_for(&self, url: &Uri, context: &CookieContext) -> Option<String> {
+        self.matching_cookies(url, context, true)
+    }
+
+    fn matching_cookies(
+        &self,
+        url: &Uri,
+        context: &CookieContext,
+        http_only: bool,
+    ) -> Option<String> {
         let host = url.host()?.to_ascii_lowercase();
         let path = url.path();
         let secure = is_secure_origin(url, &host);
+        let host_is_ip = is_ip(&host);
         let now = SystemTime::now();
 
         let mut matching: Vec<&Cookie> = self
@@ -421,10 +459,11 @@ impl CookieJar {
                     && if c.host_only {
                         host == c.domain
                     } else {
-                        domain_matches(&host, &c.domain)
+                        domain_matches_for(&host, host_is_ip, &c.domain)
                     }
                     && path_matches(path, &c.path)
                     && context.includes(c, now)
+                    && (http_only || !c.http_only)
             })
             .collect();
         if matching.is_empty() {
@@ -542,7 +581,8 @@ pub struct CookieParams {
     pub http_only: bool,
     /// Only send over HTTPS. Ignored with `url`, whose scheme decides.
     pub secure: bool,
-    /// `Strict`, `Lax` or `None` (ASCII case-insensitive); defaults to `Lax`.
+    /// `Strict`, `Lax` or `None` (ASCII case-insensitive); without one the attribute is unspecified
+    /// (Chromium then treats the cookie as `Lax`, Firefox and Safari as `None`).
     pub same_site: Option<String>,
     /// Overrides whether the cookie is host-only.
     pub host_only: Option<bool>,
@@ -567,6 +607,34 @@ pub enum PartitionKey {
     },
     /// An opaque key (a sandboxed or fenced frame).
     Opaque,
+}
+
+impl PartitionKey {
+    /// The key from a browser's exported cookie fields: `partitionKeyOpaque` wins over the
+    /// top-level site, whose `hasCrossSiteAncestor` counts as `false` when absent.
+    #[must_use]
+    pub fn from_export(
+        top_level_site: Option<String>,
+        cross_site_ancestor: Option<bool>,
+        opaque: bool,
+    ) -> Option<Self> {
+        if opaque {
+            return Some(Self::Opaque);
+        }
+        top_level_site.map(|top_level_site| Self::Site {
+            top_level_site,
+            cross_site_ancestor: cross_site_ancestor.unwrap_or(false),
+        })
+    }
+
+    /// The top-level site of a site key; `None` for an opaque one.
+    #[must_use]
+    pub fn top_level_site(&self) -> Option<&str> {
+        match self {
+            Self::Site { top_level_site, .. } => Some(top_level_site),
+            Self::Opaque => None,
+        }
+    }
 }
 
 impl std::fmt::Display for PartitionKey {
@@ -1032,7 +1100,7 @@ fn match_month(token: &str) -> Option<u32> {
         .map(|i| i as u32 + 1)
 }
 
-fn parse_http_date(s: &str) -> Option<SystemTime> {
+pub(crate) fn parse_http_date(s: &str) -> Option<SystemTime> {
     let mut time = None;
     let mut day = None;
     let mut month = None;
@@ -1093,17 +1161,20 @@ const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 }
 
 pub(crate) fn is_public_suffix(domain: &str) -> bool {
-    psl::suffix(domain.as_bytes()).is_some_and(|suffix| {
-        suffix.is_known() && suffix.as_bytes().eq_ignore_ascii_case(domain.as_bytes())
-    })
+    psl::suffix(domain.as_bytes())
+        .is_some_and(|suffix| suffix.as_bytes().eq_ignore_ascii_case(domain.as_bytes()))
 }
 
 fn domain_matches(host: &str, domain: &str) -> bool {
+    domain_matches_for(host, is_ip(host), domain)
+}
+
+fn domain_matches_for(host: &str, host_is_ip: bool, domain: &str) -> bool {
     host == domain
-        || (!is_ip(host)
-            && host
-                .strip_suffix(domain)
-                .is_some_and(|rest| rest.ends_with('.')))
+        || (host
+            .strip_suffix(domain)
+            .is_some_and(|rest| rest.ends_with('.'))
+            && !host_is_ip)
 }
 
 fn is_ip(host: &str) -> bool {

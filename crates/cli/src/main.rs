@@ -484,8 +484,10 @@ fn list_browsers() -> String {
         let platforms: Vec<&str> = platforms.iter().map(|os| os.name()).collect();
         let platforms = platforms.join(", ");
         let (oldest, latest) = (&versions[0].1, &versions[versions.len() - 1].1);
+        let bare =
+            BrowserProfile::resolve_name(&prefix).map_or_else(|_| latest.clone(), |e| e.version);
         let _ = writeln!(out, "\n  {label} ({oldest}-{latest}; {platforms}):");
-        let _ = writeln!(out, "    {prefix:<22}{label} {latest} on {bare_os}");
+        let _ = writeln!(out, "    {prefix:<22}{label} {bare} on {bare_os}");
         for (tag, version) in &versions {
             let name = format!("{prefix}{tag}");
             let _ = writeln!(out, "    {name:<22}{label} {version}");
@@ -606,14 +608,6 @@ fn response_head(response: &StreamingResponse) -> String {
     head
 }
 
-fn header<'a>(response: &'a StreamingResponse, name: &str) -> Option<&'a str> {
-    response
-        .headers
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value.as_str())
-}
-
 /// The `--json` envelope around a response and its body.
 fn json_envelope(
     response: &StreamingResponse,
@@ -629,7 +623,10 @@ fn json_envelope(
             .expect("only ever inserted as an array above")
             .push(json!(value));
     }
-    let text = decode_body_text(body, header(response, "content-type"));
+    let text = decode_body_text(
+        body,
+        koon_core::header_value(&response.headers, "content-type"),
+    );
     let envelope = json!({
         "status": response.status,
         "headers": headers,
@@ -659,7 +656,10 @@ async fn write_response(cli: &Cli, response: &mut StreamingResponse) -> Result<(
         let bytes = if cli.json_output {
             json_envelope(response, &body, blocked)?
         } else {
-            let text = decode_body_text(&body, header(response, "content-type"));
+            let text = decode_body_text(
+                &body,
+                koon_core::header_value(&response.headers, "content-type"),
+            );
             (head.unwrap_or_default() + &text).into_bytes()
         };
         let mut sink = Sink::open(output)?;
@@ -856,6 +856,7 @@ fn main() -> ExitCode {
         .stack_size(16 * 1024 * 1024)
         .spawn(|| {
             tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
                 .enable_all()
                 .build()
                 .expect("failed to start the tokio runtime")

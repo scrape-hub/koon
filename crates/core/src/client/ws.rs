@@ -21,6 +21,7 @@ pub(super) struct WsTarget<'a> {
     pub proxy: Option<&'a ProxyConfig>,
     pub cookie: Option<&'a str>,
     pub extra_headers: &'a [(String, String)],
+    pub accept_language: Option<&'a str>,
 }
 
 impl WsTarget<'_> {
@@ -31,6 +32,7 @@ impl WsTarget<'_> {
             port: self.port,
             proxy: self.proxy.map(|p| p.url.to_string()),
             for_websockets,
+            partition: super::partition::Partition::of_navigation(self.http_uri),
         }
     }
 }
@@ -95,7 +97,7 @@ impl super::Client {
     ) -> Result<Opened, Error> {
         let key = target.pool_key(true);
         for _ in 0..2 {
-            let gate = self.pool.connect_gate(&key).await;
+            let gate = self.pool.connect_gate(&key, false).await;
             let (mut conn, id) = match self.pool.get_mux(&key) {
                 Some(pooled) => {
                     if let Mux::H2(conn) = pooled.mux {
@@ -106,7 +108,13 @@ impl super::Client {
                 }
                 None => {
                     let (tls, peer_addr) = self
-                        .connect_tls(target.host, target.port, target.proxy, AlpnMode::Profile)
+                        .connect_tls(
+                            target.host,
+                            target.port,
+                            target.proxy,
+                            AlpnMode::Profile,
+                            &super::partition::Partition::of_navigation(target.http_uri),
+                        )
                         .await?;
                     if tls.ssl().selected_alpn_protocol() != Some(b"h2") {
                         drop(gate);
@@ -154,7 +162,13 @@ impl super::Client {
     async fn websocket_h1(&self, target: &WsTarget<'_>, alpn: AlpnMode) -> Result<Opened, Error> {
         let conn: BoxedIo = if target.secure {
             let (tls, _) = self
-                .connect_tls(target.host, target.port, target.proxy, alpn)
+                .connect_tls(
+                    target.host,
+                    target.port,
+                    target.proxy,
+                    alpn,
+                    &super::partition::Partition::of_navigation(target.http_uri),
+                )
                 .await?;
             Box::new(tls)
         } else {
@@ -180,23 +194,22 @@ impl super::Client {
             &self.custom_headers,
             target.extra_headers,
         );
-        self.farble_websocket_accept_language(&mut headers, target);
+        self.websocket_accept_language(&mut headers, target);
         websocket::connect(conn, target.uri, headers, &key).await
     }
 
-    fn farble_websocket_accept_language(
-        &self,
-        headers: &mut [(String, String)],
-        target: &WsTarget<'_>,
-    ) {
-        if !self.profile.farble_accept_language {
-            return;
-        }
+    fn websocket_accept_language(&self, headers: &mut [(String, String)], target: &WsTarget<'_>) {
         let caller_sets = |name: &str| {
             headers::header_value(&self.custom_headers, name).is_some()
                 || headers::header_value(target.extra_headers, name).is_some()
         };
         if caller_sets("accept-language") {
+            return;
+        }
+        if let Some(language) = target.accept_language {
+            headers::replace_accept_language(headers, language);
+        }
+        if !self.profile.farble_accept_language {
             return;
         }
         let origin =
@@ -219,7 +232,7 @@ impl super::Client {
             &self.custom_headers,
             target.extra_headers,
         );
-        self.farble_websocket_accept_language(&mut headers, target);
+        self.websocket_accept_language(&mut headers, target);
         let (response, send, recv) = self
             .open_h2_websocket(conn, target.http_uri, &headers)
             .await?;

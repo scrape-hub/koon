@@ -7,7 +7,8 @@
  * - version: optional number (e.g. 145, 148)
  * - os: optional suffix with dash (e.g. -windows, -macos, -linux, -android, -ios)
  *
- * Without a version, the latest one; without an OS, Windows (Safari: macOS).
+ * Without a version, the latest one; without an OS, the host's system (Windows on Windows, else
+ * Linux), except Edge (Windows) and Safari (macOS).
  *
  * Examples: "chrome", "chrome152", "chrome152-macos", "firefox154-linux",
  *           "chrome-mobile152", "firefox-mobile154", "safari-mobile266", "okhttp5"
@@ -80,8 +81,10 @@ export type OnRedirectHook = (status: number, url: string, headers: KoonHeaderEn
 export interface KoonOptions {
   /**
    * Browser profile to impersonate, such as `chrome`, `firefox154`, `chrome-macos`,
-   * `safari-mobile266` or `okhttp5`. Without a version it is the newest one, without an OS desktop
-   * browsers impersonate Windows and Safari macOS. Default: `"chrome"`.
+   * `safari-mobile266` or `okhttp5`. Without a version it is the newest one, for Chrome the one
+   * Google's update service installs; without an OS desktop browsers impersonate the host's system
+   * (Windows on Windows, else Linux), except Edge (Windows) and Safari (macOS). Default:
+   * `"chrome"`.
    */
   browser?: Browser;
   /**
@@ -133,6 +136,28 @@ export interface KoonOptions {
   followRedirects?: boolean;
   /** Maximum number of redirects to follow. Default: 10. */
   maxRedirects?: number;
+  /**
+   * Clear the challenge pages bot protection shows instead of a page, as the browser does, where
+   * that needs no JavaScript engine: Akamai's bm-verify. Needs the cookie jar. Default: `true`.
+   */
+  solveChallenges?: boolean;
+  /**
+   * Load what a 103 Early Hints response to a navigation over HTTP/2 or HTTP/3 asks for, as
+   * Chromium and Firefox do: it opens the connections of its `preconnect` links and fetches its
+   * `preload` and `modulepreload` links, which a later 103 does not fetch again while they are
+   * fresh. Chromium and Firefox profiles, and Safari 18 on macOS, which only opens one connection
+   * per `preconnect` link origin for a 103 over HTTP/2; the extra requests cost traffic. Default:
+   * `false`.
+   */
+  earlyHints?: boolean;
+  /**
+   * Speak HTTP/3 through a `socks5://` or `socks5h://` proxy that relays UDP (UDP ASSOCIATE), once
+   * an Alt-Svc header seen through that proxy offers it. The host name goes to the proxy, never to
+   * a local resolver; a proxy that refuses UDP is not asked again by the client. Off by default:
+   * many proxies relay no UDP, and a proxy whose UDP leaves from another IP than its TCP would
+   * switch a session's IP between HTTP/2 and HTTP/3. Default: `false`.
+   */
+  socksHttp3?: boolean;
   /** Keep cookies across requests. Default: `true`. */
   cookieJar?: boolean;
   /** Resume TLS sessions. Default: `true`. */
@@ -158,16 +183,33 @@ export interface KoonOptions {
   onRedirect?: OnRedirectHook;
   /**
    * Automatic retries on transport errors. With `proxies`, each retry takes the next proxy. A
-   * request that may already have reached the server is retried only for idempotent methods.
-   * Default: 0.
+   * request that may already have reached the server is retried only if its method is idempotent or
+   * it has an `Idempotency-Key` header. For the resend browsers make when a reused connection drops
+   * a request, see `resendPosts`. Default: 0.
    */
   retries?: number;
+  /**
+   * Send a POST again on another connection when a reused HTTP/1.1 connection closes before the
+   * response, as Chrome and Firefox do. The same goes for PATCH and other non-idempotent methods.
+   * Usually the server closed the idle connection before the request arrived, but it may have
+   * handled it. Set to `false`, such a request fails instead. It is still sent again if its upload
+   * broke off midway or if it has an `Idempotency-Key` or `X-Idempotency-Key` header. This resend
+   * does not count as one of the `retries`. Default: `true`.
+   */
+  resendPosts?: boolean;
   /**
    * The user's language, such as `de-AT`, to match the proxy's country. The Accept-Language header
    * becomes what the profile's browser sends for it: Chrome the list of the UI language it picks
    * (`de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7`), Safari `de-DE,de;q=0.9`.
    */
   locale?: string;
+  /**
+   * Look up the country of the IP the requests leave from and send its language as Accept-Language,
+   * as `locale` would; a `locale` given takes priority. The lookup is one request to `ipinfo.io`
+   * (else `ipwho.is`) through each proxy before its first request, kept for the client's life; a
+   * request whose lookup fails fails with `PROXY_ERROR`. Default: `false`.
+   */
+  geoip?: boolean;
   /**
    * Headers of the HTTP CONNECT request to the proxy, in order: session IDs, geo-targeting,
    * authentication.
@@ -260,8 +302,10 @@ export interface KoonStreamingOptions extends KoonRequestOptions {
 export interface KoonProxyOptions {
   /**
    * Browser profile to impersonate, such as `chrome`, `firefox154`, `chrome-macos`,
-   * `safari-mobile266` or `okhttp5`. Without a version it is the newest one, without an OS desktop
-   * browsers impersonate Windows and Safari macOS. Default: `"chrome"`.
+   * `safari-mobile266` or `okhttp5`. Without a version it is the newest one, for Chrome the one
+   * Google's update service installs; without an OS desktop browsers impersonate the host's system
+   * (Windows on Windows, else Linux), except Edge (Windows) and Safari (macOS). Default:
+   * `"chrome"`.
    */
   browser?: Browser;
   /**
@@ -307,16 +351,33 @@ export interface KoonProxyOptions {
   localAddress?: string;
   /**
    * Automatic retries on transport errors. With `proxies`, each retry takes the next proxy. A
-   * request that may already have reached the server is retried only for idempotent methods.
-   * Default: 0.
+   * request that may already have reached the server is retried only if its method is idempotent or
+   * it has an `Idempotency-Key` header. For the resend browsers make when a reused connection drops
+   * a request, see `resendPosts`. Default: 0.
    */
   retries?: number;
+  /**
+   * Send a POST again on another connection when a reused HTTP/1.1 connection closes before the
+   * response, as Chrome and Firefox do. The same goes for PATCH and other non-idempotent methods.
+   * Usually the server closed the idle connection before the request arrived, but it may have
+   * handled it. Set to `false`, such a request fails instead. It is still sent again if its upload
+   * broke off midway or if it has an `Idempotency-Key` or `X-Idempotency-Key` header. This resend
+   * does not count as one of the `retries`. Default: `true`.
+   */
+  resendPosts?: boolean;
   /**
    * The user's language, such as `de-AT`, to match the proxy's country. The Accept-Language header
    * becomes what the profile's browser sends for it: Chrome the list of the UI language it picks
    * (`de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7`), Safari `de-DE,de;q=0.9`.
    */
   locale?: string;
+  /**
+   * Look up the country of the IP the requests leave from and send its language as Accept-Language,
+   * as `locale` would; a `locale` given takes priority. The lookup is one request to `ipinfo.io`
+   * (else `ipwho.is`) through each proxy before its first request, kept for the client's life; a
+   * request whose lookup fails fails with `PROXY_ERROR`. Default: `false`.
+   */
+  geoip?: boolean;
   /**
    * Headers of the HTTP CONNECT request to the proxy, in order: session IDs, geo-targeting,
    * authentication.
@@ -380,8 +441,10 @@ export interface KoonProxyOptions {
 export interface KoonVerifyOptions {
   /**
    * Browser profile to impersonate, such as `chrome`, `firefox154`, `chrome-macos`,
-   * `safari-mobile266` or `okhttp5`. Without a version it is the newest one, without an OS desktop
-   * browsers impersonate Windows and Safari macOS. Default: `"chrome"`.
+   * `safari-mobile266` or `okhttp5`. Without a version it is the newest one, for Chrome the one
+   * Google's update service installs; without an OS desktop browsers impersonate the host's system
+   * (Windows on Windows, else Linux), except Edge (Windows) and Safari (macOS). Default:
+   * `"chrome"`.
    */
   browser?: Browser;
   /**
@@ -427,10 +490,20 @@ export interface KoonVerifyOptions {
   localAddress?: string;
   /**
    * Automatic retries on transport errors. With `proxies`, each retry takes the next proxy. A
-   * request that may already have reached the server is retried only for idempotent methods.
-   * Default: 0.
+   * request that may already have reached the server is retried only if its method is idempotent or
+   * it has an `Idempotency-Key` header. For the resend browsers make when a reused connection drops
+   * a request, see `resendPosts`. Default: 0.
    */
   retries?: number;
+  /**
+   * Send a POST again on another connection when a reused HTTP/1.1 connection closes before the
+   * response, as Chrome and Firefox do. The same goes for PATCH and other non-idempotent methods.
+   * Usually the server closed the idle connection before the request arrived, but it may have
+   * handled it. Set to `false`, such a request fails instead. It is still sent again if its upload
+   * broke off midway or if it has an `Idempotency-Key` or `X-Idempotency-Key` header. This resend
+   * does not count as one of the `retries`. Default: `true`.
+   */
+  resendPosts?: boolean;
   /**
    * The user's language, such as `de-AT`, to match the proxy's country. The Accept-Language header
    * becomes what the profile's browser sends for it: Chrome the list of the UI language it picks

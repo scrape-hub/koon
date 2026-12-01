@@ -218,6 +218,10 @@ impl DohResolver {
         super::first_https_record(|| self.query_https_records(hostname)).await
     }
 
+    pub(crate) fn cached_https_records(&self, hostname: &str) -> Option<Vec<HttpsRecord>> {
+        self.https_cache.get(hostname)
+    }
+
     pub(crate) async fn query_https_records(
         &self,
         hostname: &str,

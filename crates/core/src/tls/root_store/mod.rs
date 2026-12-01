@@ -21,16 +21,6 @@ struct ChromeAnchor {
     der: &'static str,
 }
 
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
-            let _ = write!(s, "{b:02x}");
-            s
-        })
-}
-
 fn certs() -> &'static [X509] {
     static CERTS: OnceLock<Vec<X509>> = OnceLock::new();
     CERTS.get_or_init(|| {
@@ -40,7 +30,7 @@ fn certs() -> &'static [X509] {
             .map(|der| {
                 let digest =
                     hash(MessageDigest::sha256(), der.as_ref()).expect("SHA-256 of a certificate");
-                hex(&digest)
+                crate::util::hex(&digest)
             })
             .collect();
         let chrome_only = chrome_root_store::ANCHORS

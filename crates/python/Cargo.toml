@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 workspace = true
 
 [dependencies]
-koon-core = { path = "../core", features = ["doh"] }
+koon-core = { path = "../core" }
 pyo3 = { version = "0.30", features = ["extension-module", "abi3-py311"] }
 pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
 tokio = { version = "1", features = ["sync", "time", "macros", "rt-multi-thread"] }

@@ -8,7 +8,7 @@ use super::order_tables::{
     SAFARI_SONOMA_LEGACY_GET_REFERER,
 };
 use super::util::{header_value, is_get_or_head};
-use super::{AddedHints, Family, HeaderInput, Mode, Protocol, RequestContext};
+use super::{AddedHints, Family, HeaderInput, Mode, PageRequest, Protocol, RequestContext};
 use crate::client::client_hints;
 
 const CONNECTION_SPECIFIC: &[&str] = &[
@@ -95,7 +95,15 @@ pub(super) fn order_headers(
         sort_into(headers, &order);
         return;
     }
-    let order = canonical_order(family, mode, redirected);
+    let order = if family == Family::Firefox
+        && mode == Mode::Cors
+        && !redirected
+        && matches!(context.page_request, PageRequest::Xhr { .. })
+    {
+        Some(FIREFOX_NAV)
+    } else {
+        canonical_order(family, mode, redirected)
+    };
     let readded_hints_after = if restarted {
         Some("accept")
     } else if redirected && family == Family::Chromium {

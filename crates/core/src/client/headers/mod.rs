@@ -2,6 +2,7 @@ mod context;
 mod fetch_metadata;
 mod order;
 mod order_tables;
+mod preload;
 mod safari_map;
 mod util;
 mod websocket;
@@ -13,12 +14,16 @@ use super::client_hints::{self, ClientHintsState};
 use crate::profile::BrowserProfile;
 pub use crate::profile::HeaderFamily as Family;
 pub use context::RequestContext;
+pub(crate) use context::{Credentials, Frame};
 pub use fetch_metadata::is_potentially_trustworthy;
 use fetch_metadata::{apply_insecure_context, apply_mode};
 pub(crate) use fetch_metadata::{cookie_context, cookie_rules, redirect_referrer};
 pub use order::host_header;
 use order::{finalize_http1, finalize_multiplexed, order_headers, sonoma_order, sort_into};
+use order_tables::FIREFOX_PREFLIGHT;
+pub(crate) use preload::{Preload, preload_headers, render_preload};
 pub use util::header_value;
+pub(crate) use util::is_cors_preflight;
 use util::{content_length, cookie_header, merge_caller_headers, remove};
 pub use websocket::{build_websocket, build_websocket_h2};
 
@@ -48,6 +53,17 @@ pub(crate) enum Mode {
     Cors,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum PageRequest {
+    #[default]
+    Caller,
+    ScriptNavigation,
+    Reload,
+    Xhr {
+        sync: bool,
+    },
+}
+
 pub struct HeaderInput<'a> {
     pub profile: &'a BrowserProfile,
     pub protocol: Protocol,
@@ -64,11 +80,28 @@ pub struct HeaderInput<'a> {
     pub restarted: bool,
     pub context: Option<&'a RequestContext>,
     pub safari_dict: Option<&'a HeaderDict>,
+    pub accept_language: Option<&'a str>,
+}
+
+pub(crate) fn replace_accept_language(headers: &mut [(String, String)], value: &str) {
+    if let Some((_, current)) = headers
+        .iter_mut()
+        .find(|(name, _)| name.eq_ignore_ascii_case("accept-language"))
+    {
+        *current = value.to_string();
+    }
 }
 
 pub(crate) fn build(input: &HeaderInput) -> (Vec<(String, String)>, Option<HeaderDict>) {
     let family = Family::of(input.profile);
-    let caller = merge_caller_headers(input.client_headers, input.request_headers);
+    let mut caller = merge_caller_headers(input.client_headers, input.request_headers);
+    let firefox_preflight = family == Family::Firefox
+        && is_cors_preflight(input.method, input.client_headers, input.request_headers);
+    if firefox_preflight {
+        caller.retain(|(name, _)| {
+            FIREFOX_PREFLIGHT_CALLER.contains(&name.to_ascii_lowercase().as_str())
+        });
+    }
     let caller_value = |name: &str| header_value(&caller, name);
 
     let mut headers: Vec<(String, String)> = input
@@ -77,6 +110,9 @@ pub(crate) fn build(input: &HeaderInput) -> (Vec<(String, String)>, Option<Heade
         .iter()
         .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
         .collect();
+    if let Some(language) = input.accept_language {
+        replace_accept_language(&mut headers, language);
+    }
     let safari_layout =
         (family == Family::Safari).then(|| crate::profile::SafariLayout::of(input.profile));
     if safari_layout
@@ -103,7 +139,28 @@ pub(crate) fn build(input: &HeaderInput) -> (Vec<(String, String)>, Option<Heade
             &derived
         }
     };
-    let mode = context.mode;
+    let mode = if firefox_preflight {
+        Mode::Cors
+    } else {
+        context.mode
+    };
+    if family == Family::Chromium
+        && is_cors_preflight(input.method, input.client_headers, input.request_headers)
+    {
+        let mut headers = chromium_preflight(input, &caller, context);
+        match input.protocol {
+            Protocol::Http1 => {
+                let casing = [
+                    "Access-Control-Request-Method",
+                    "Access-Control-Request-Headers",
+                ]
+                .map(|name| (name.to_ascii_lowercase(), name.to_string()));
+                finalize_http1(family, input, &casing, &mut headers);
+            }
+            Protocol::Http2 | Protocol::Http3 => finalize_multiplexed(&mut headers),
+        }
+        return (headers, None);
+    }
 
     if family.is_browser() {
         apply_mode(
@@ -113,6 +170,11 @@ pub(crate) fn build(input: &HeaderInput) -> (Vec<(String, String)>, Option<Heade
             context.fetch_site,
             caller_value("accept").is_some(),
             caller_value("sec-fetch-dest"),
+            if firefox_preflight {
+                PageRequest::Caller
+            } else {
+                context.page_request
+            },
         );
     }
     if safari_layout.is_some_and(|l| l.stack == crate::profile::SafariStack::Tahoe)
@@ -130,14 +192,29 @@ pub(crate) fn build(input: &HeaderInput) -> (Vec<(String, String)>, Option<Heade
     }
 
     let mut hints = AddedHints::default();
-    if let (Family::Chromium, true, Some(state)) = (family, secure, input.client_hints) {
-        hints = add_client_hints(
-            &mut headers,
-            input,
-            state,
-            mode,
-            context.initiator.as_deref(),
-        );
+    if family == Family::Chromium && context.frame.as_ref().is_some_and(|f| f.worker) {
+        headers.retain(|(name, _)| client_hints::Hint::from_header(name).is_none());
+    } else if let (Family::Chromium, true, Some(state)) = (family, secure, input.client_hints) {
+        hints = add_client_hints(&mut headers, input, state, mode, context);
+    }
+    let storage_access = match family {
+        Family::Chromium => Some("active"),
+        Family::Firefox if preload::firefox_sends_storage_access(&input.profile.headers) => {
+            Some("none")
+        }
+        _ => None,
+    };
+    if let (Some(value), true, true) = (
+        storage_access,
+        secure,
+        context.frame.as_ref().is_some_and(|frame| {
+            frame.credentials == Credentials::Include
+                && frame.top.as_deref().is_some_and(|top| {
+                    fetch_metadata::compute_fetch_site(input.uri, top) == "cross-site"
+                })
+        }),
+    ) {
+        headers.push(("sec-fetch-storage-access".into(), value.into()));
     }
 
     let mut custom_casing: Vec<(String, String)> = Vec::new();
@@ -163,17 +240,40 @@ pub(crate) fn build(input: &HeaderInput) -> (Vec<(String, String)>, Option<Heade
             }
         }
     }
+    if let Some(priority) = context
+        .frame
+        .as_ref()
+        .and_then(|f| f.priority.as_deref())
+        .filter(|_| !firefox_preflight)
+    {
+        headers.retain(|(name, _)| name != "priority");
+        if !priority.is_empty() {
+            headers.push(("priority".into(), priority.to_string()));
+        }
+    }
     if family == Family::Safari && mode == Mode::Cors {
         safari_map::add_fetch_headers(&mut headers, &caller);
     }
     if let Some(origin) = &context.own_origin {
         headers.push(("origin".into(), origin.clone()));
     }
-    if let Some(length) = content_length(family, input.method, input.body_len) {
-        headers.push(("content-length".into(), length));
-    }
-    if let Some(cookie) = cookie_header(input.client_headers, input.request_headers, input.cookie) {
-        headers.push(("cookie".into(), cookie));
+    if !firefox_preflight {
+        if let Some(length) = content_length(family, input.method, input.body_len) {
+            headers.push(("content-length".into(), length));
+        }
+        if let Some(cookie) =
+            cookie_header(input.client_headers, input.request_headers, input.cookie)
+        {
+            headers.push(("cookie".into(), cookie));
+        }
+    } else {
+        custom_casing.extend(
+            [
+                "Access-Control-Request-Method",
+                "Access-Control-Request-Headers",
+            ]
+            .map(|name| (name.to_ascii_lowercase(), name.to_string())),
+        );
     }
     if let (true, None, Some(state)) = (
         input.profile.farble_accept_language,
@@ -193,7 +293,11 @@ pub(crate) fn build(input: &HeaderInput) -> (Vec<(String, String)>, Option<Heade
     }
 
     let restarted = input.restarted && hints.any && mode != Mode::Cors;
-    order_headers(&mut headers, family, context, &caller, &hints, restarted);
+    if firefox_preflight {
+        sort_into(&mut headers, FIREFOX_PREFLIGHT);
+    } else {
+        order_headers(&mut headers, family, context, &caller, &hints, restarted);
+    }
     let mut safari_dict = None;
     if let Some(layout) = safari_layout {
         if layout.stack == crate::profile::SafariStack::Sonoma {
@@ -206,6 +310,8 @@ pub(crate) fn build(input: &HeaderInput) -> (Vec<(String, String)>, Option<Heade
                 method: input.method,
                 uri: input.uri,
                 mode,
+                sync_xhr: context.page_request == PageRequest::Xhr { sync: true },
+                reload: context.page_request == PageRequest::Reload,
                 secure,
                 body: input.body_len.is_some(),
                 ios: layout.ios,
@@ -217,11 +323,87 @@ pub(crate) fn build(input: &HeaderInput) -> (Vec<(String, String)>, Option<Heade
             safari_dict = Some(dict);
         }
     }
+    if family == Family::Firefox && header_value(&headers, "sec-fetch-mode") == Some("no-cors") {
+        if let Some(at) = headers
+            .iter()
+            .position(|(k, _)| k == "sec-fetch-storage-access")
+        {
+            let header = headers.remove(at);
+            let slot = headers
+                .iter()
+                .position(|(k, _)| k == "referer")
+                .unwrap_or(at.min(headers.len()));
+            headers.insert(slot, header);
+        }
+    }
     match input.protocol {
         Protocol::Http1 => finalize_http1(family, input, &custom_casing, &mut headers),
         Protocol::Http2 | Protocol::Http3 => finalize_multiplexed(&mut headers),
     }
     (headers, safari_dict)
+}
+
+const FIREFOX_PREFLIGHT_CALLER: &[&str] = &[
+    "access-control-request-method",
+    "access-control-request-headers",
+    "origin",
+    "referer",
+    "user-agent",
+    "accept-language",
+    "accept-encoding",
+];
+
+fn chromium_preflight(
+    input: &HeaderInput,
+    caller: &[(String, String)],
+    context: &RequestContext,
+) -> Vec<(String, String)> {
+    let template = |name: &str| {
+        if let Some(language) = input.accept_language.filter(|_| name == "accept-language") {
+            return Some(language.to_string());
+        }
+        input
+            .profile
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    };
+    let given = |name: &str| header_value(caller, name).map(str::to_string);
+    let mut out: Vec<(String, String)> = vec![("accept".into(), "*/*".into())];
+    for name in [
+        "access-control-request-method",
+        "access-control-request-headers",
+    ] {
+        if let Some(value) = given(name) {
+            out.push((name.into(), value));
+        }
+    }
+    if let Some(origin) = given("origin")
+        .or_else(|| context.own_origin.clone())
+        .or_else(|| context.initiator.clone())
+    {
+        out.push(("origin".into(), origin));
+    }
+    if let Some(agent) = template("user-agent") {
+        out.push(("user-agent".into(), agent));
+    }
+    out.push(("sec-fetch-mode".into(), "cors".into()));
+    out.push((
+        "sec-fetch-site".into(),
+        context.fetch_site.unwrap_or("cross-site").into(),
+    ));
+    out.push(("sec-fetch-dest".into(), "empty".into()));
+    if let Some(referer) = given("referer") {
+        out.push(("referer".into(), referer));
+    }
+    for name in ["accept-encoding", "accept-language"] {
+        if let Some(value) = given(name).or_else(|| template(name)) {
+            out.push((name.into(), value));
+        }
+    }
+    out.push(("priority".into(), "u=1, i".into()));
+    out
 }
 
 fn apply_okhttp_quirks(
@@ -337,28 +519,47 @@ fn add_client_hints(
     input: &HeaderInput,
     state: &ClientHintsState,
     mode: Mode,
-    page: Option<&str>,
+    context: &RequestContext,
 ) -> AddedHints {
+    let page = context.initiator.as_deref();
     let target = client_hints::origin_of(input.uri);
-    let (persisted, alps) = match mode {
-        Mode::Navigate | Mode::FormNavigate => (
-            state.persisted(&target),
-            input
-                .accept_ch_frame
-                .and_then(client_hints::parse_accept_ch)
-                .unwrap_or_default(),
-        ),
-        Mode::Cors => {
-            let same_origin = page
-                .and_then(|page| page.parse::<Uri>().ok())
-                .is_none_or(|page| client_hints::origin_of(&page) == target);
-            let hints = if same_origin {
-                state.persisted(&target)
-            } else {
-                Vec::new()
-            };
-            (hints, Vec::new())
-        }
+    let framed = context.frame.as_ref().map(|frame| {
+        let top = frame
+            .top_url()
+            .map_or_else(|| target.clone(), |top| client_hints::origin_of(&top));
+        state
+            .persisted(&top)
+            .into_iter()
+            .filter(|hint| {
+                frame
+                    .hints
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.iter().any(|f| *f == hint.feature()))
+            })
+            .collect::<Vec<_>>()
+    });
+    let (persisted, alps) = match (framed, mode) {
+        (Some(hints), _) => (hints, Vec::new()),
+        (None, mode) => match mode {
+            Mode::Navigate | Mode::FormNavigate => (
+                state.persisted(&target),
+                input
+                    .accept_ch_frame
+                    .and_then(client_hints::parse_accept_ch)
+                    .unwrap_or_default(),
+            ),
+            Mode::Cors => {
+                let same_origin = page
+                    .and_then(|page| page.parse::<Uri>().ok())
+                    .is_none_or(|page| client_hints::origin_of(&page) == target);
+                let hints = if same_origin {
+                    state.persisted(&target)
+                } else {
+                    Vec::new()
+                };
+                (hints, Vec::new())
+            }
+        },
     };
     let host = input.uri.host().unwrap_or("");
     let mut added = AddedHints::default();
