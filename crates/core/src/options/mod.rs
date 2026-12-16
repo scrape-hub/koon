@@ -116,6 +116,9 @@ pub struct CliFlag {
     /// The placeholder in `--help`; empty for switches.
     pub value_name: &'static str,
     pub form: CliForm,
+    /// An environment variable the flag can come from instead, for a value that holds
+    /// credentials, which a command line lists for other users of the machine.
+    pub env: Option<&'static str>,
 }
 
 /// One option in the scopes it applies to. A name may appear more than once, with disjoint scopes,
@@ -142,6 +145,15 @@ impl OptionSpec {
                 || format!("--{}", self.name.replace('_', "-")),
                 |flag| format!("--{}", flag.long),
             )),
+        }
+    }
+
+    /// Whether `key` is the option's name as `target` writes it, compared without building it.
+    pub fn is_key(&self, target: Target, key: &str) -> bool {
+        match target {
+            Target::Python | Target::R => self.name == key,
+            Target::Node => camel_case_eq(self.name, key),
+            Target::Cli => self.key(target) == key,
         }
     }
 
@@ -192,6 +204,23 @@ fn camel_case(snake: &str) -> String {
         }
     }
     out
+}
+
+fn camel_case_eq(snake: &str, key: &str) -> bool {
+    let mut key = key.chars();
+    let mut upper = false;
+    for c in snake.chars() {
+        if c == '_' {
+            upper = true;
+        } else {
+            let want = if upper { c.to_ascii_uppercase() } else { c };
+            upper = false;
+            if key.next() != Some(want) {
+                return false;
+            }
+        }
+    }
+    key.next().is_none()
 }
 
 /// An option value as a binding hands it over, before it is checked against the option's kind.
@@ -342,7 +371,7 @@ impl Options {
     /// in another binding's.
     pub fn spec(&self, key: &str) -> Result<&'static OptionSpec, OptionError> {
         let scope = self.scope;
-        if let Some(spec) = options_in(scope).find(|spec| spec.key(self.target) == key) {
+        if let Some(spec) = options_in(scope).find(|spec| spec.is_key(self.target, key)) {
             return Ok(spec);
         }
         let hint = options_in(scope)
@@ -370,9 +399,8 @@ impl Options {
         if matches!(value, Value::Null) {
             return Ok(());
         }
-        let key = spec.key(self.target);
         let check = Check {
-            key: &key,
+            spec,
             target: self.target,
         };
         match spec.name {
@@ -426,7 +454,7 @@ impl Options {
         Ok(())
     }
 
-    fn set_doh(&mut self, check: &Check<'_>, value: Value) -> Result<(), OptionError> {
+    fn set_doh(&mut self, check: &Check, value: Value) -> Result<(), OptionError> {
         self.connection.doh = Some(check.parsed::<DohConfig>(value)?);
         Ok(())
     }
@@ -471,10 +499,13 @@ impl Options {
         )
     }
 
+    fn profile(&self) -> Result<BrowserProfile, Error> {
+        BrowserProfile::from_name_or_json(self.browser(), self.profile_json.as_deref())
+    }
+
     /// A client builder with every option of a [`Scope::Client`] or [`Scope::Verify`] call.
     pub fn client_builder(self) -> Result<ClientBuilder, Error> {
-        let profile =
-            BrowserProfile::from_name_or_json(self.browser(), self.profile_json.as_deref())?;
+        let profile = self.profile()?;
         let mut builder = self.connection.apply(profile)?;
         if let Some(headers) = self.headers {
             builder = builder.headers(headers);
@@ -555,14 +586,18 @@ impl Options {
     }
 }
 
-struct Check<'a> {
-    key: &'a str,
+struct Check {
+    spec: &'static OptionSpec,
     target: Target,
 }
 
-impl Check<'_> {
+impl Check {
+    fn key(&self) -> Cow<'static, str> {
+        self.spec.key(self.target)
+    }
+
     fn wrong_type(&self, expected: &str) -> OptionError {
-        OptionError::Type(format!("{} must be {expected}", self.key))
+        OptionError::Type(format!("{} must be {expected}", self.key()))
     }
 
     fn text(&self, value: Value) -> Result<String, OptionError> {
@@ -596,13 +631,16 @@ impl Check<'_> {
         let expected = "a whole number >= 0";
         match value {
             Value::Int(n) => u64::try_from(n)
-                .map_err(|_| invalid(format!("{} must be {expected}, not {n}", self.key))),
+                .map_err(|_| invalid(format!("{} must be {expected}, not {n}", self.key()))),
             Value::Float(n) => {
                 if !(n >= 0.0 && n.fract() == 0.0) {
-                    return Err(invalid(format!("{} must be {expected}, not {n}", self.key)));
+                    return Err(invalid(format!(
+                        "{} must be {expected}, not {n}",
+                        self.key()
+                    )));
                 }
                 if n > 9_007_199_254_740_992.0 {
-                    return Err(invalid(format!("{} is too large: {n}", self.key)));
+                    return Err(invalid(format!("{} is too large: {n}", self.key())));
                 }
                 Ok(n as u64)
             }
@@ -612,7 +650,7 @@ impl Check<'_> {
 
     fn count(&self, value: Value) -> Result<u32, OptionError> {
         let whole = self.whole(value)?;
-        u32::try_from(whole).map_err(|_| invalid(format!("{} is too large: {whole}", self.key)))
+        u32::try_from(whole).map_err(|_| invalid(format!("{} is too large: {whole}", self.key())))
     }
 
     fn size(&self, value: Value) -> Result<u64, OptionError> {
@@ -628,7 +666,7 @@ impl Check<'_> {
         Duration::try_from_secs_f64(secs).map_err(|_| {
             invalid(format!(
                 "{} must be a finite number of seconds >= 0 (0 means no timeout), not {secs}",
-                self.key
+                self.key()
             ))
         })
     }
@@ -654,9 +692,12 @@ impl Check<'_> {
         let text = self
             .text(value)
             .map_err(|_| self.wrong_type("an IP address"))?;
-        text.trim()
-            .parse()
-            .map_err(|_| invalid(format!("{} must be an IP address, not '{text}'", self.key)))
+        text.trim().parse().map_err(|_| {
+            invalid(format!(
+                "{} must be an IP address, not '{text}'",
+                self.key()
+            ))
+        })
     }
 
     fn ip_version(&self, value: Value) -> Result<IpVersion, OptionError> {
@@ -678,7 +719,7 @@ impl Check<'_> {
                 u16::try_from(bytes).map(ServerPadding::Bytes).map_err(|_| {
                     invalid(format!(
                         "{} must be 'none' or a number of bytes (0-65535), not {bytes}",
-                        self.key
+                        self.key()
                     ))
                 })
             }
@@ -702,7 +743,7 @@ impl Check<'_> {
             }
             Value::Text(text) => match text.split_once(':') {
                 Some((user, pass)) => (user.to_string(), pass.to_string()),
-                None => return Err(invalid(format!("{} must be USER:PASS", self.key))),
+                None => return Err(invalid(format!("{} must be USER:PASS", self.key()))),
             },
             Value::Pairs(pairs) => {
                 let field = |name: &str| {

@@ -126,7 +126,7 @@ impl super::Client {
                         ..ConnInfo::default()
                     };
                     let conn = self.h2_handshake(tls).await?;
-                    let id = self.pool.put_mux(key.clone(), Mux::H2(conn.clone()), info);
+                    let id = self.pool.put_mux(&key, Mux::H2(conn.clone()), info);
                     (conn, id)
                 }
             };
@@ -191,16 +191,17 @@ impl super::Client {
             target.http_uri,
             &key,
             target.cookie,
-            &self.custom_headers,
+            &self.config.custom_headers,
             target.extra_headers,
         );
         self.websocket_accept_language(&mut headers, target);
-        websocket::connect(conn, target.uri, headers, &key).await
+        let deflate_min_size = websocket::policy(&self.profile).deflate_min_size;
+        websocket::connect(conn, target.uri, headers, &key, deflate_min_size).await
     }
 
     fn websocket_accept_language(&self, headers: &mut [(String, String)], target: &WsTarget<'_>) {
         let caller_sets = |name: &str| {
-            headers::header_value(&self.custom_headers, name).is_some()
+            headers::header_value(&self.config.custom_headers, name).is_some()
                 || headers::header_value(target.extra_headers, name).is_some()
         };
         if caller_sets("accept-language") {
@@ -215,7 +216,7 @@ impl super::Client {
         let origin =
             headers::header_value(headers, "origin").and_then(|o| o.parse::<http::Uri>().ok());
         let site = origin.as_ref().unwrap_or(target.http_uri);
-        headers::farble_accept_language(headers, &self.client_hints, site);
+        headers::farble_accept_language(headers, &self.session.client_hints, site);
     }
 
     async fn websocket_h2(
@@ -229,14 +230,15 @@ impl super::Client {
             target.uri,
             target.http_uri,
             target.cookie,
-            &self.custom_headers,
+            &self.config.custom_headers,
             target.extra_headers,
         );
         self.websocket_accept_language(&mut headers, target);
         let (response, send, recv) = self
             .open_h2_websocket(conn, target.http_uri, &headers)
             .await?;
-        websocket::connect_h2(response, send, recv, &headers, close)
+        let deflate_min_size = websocket::policy(&self.profile).deflate_min_size;
+        websocket::connect_h2(response, send, recv, &headers, close, deflate_min_size)
             .await
             .map_err(|error| MuxFailure {
                 error: ExchangeError::Sent(error),

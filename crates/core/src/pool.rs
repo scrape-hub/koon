@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -10,9 +10,7 @@ use crate::client::BoxedIo;
 
 const MAX_IDLE_H1_PER_ORIGIN: usize = 6;
 
-const MAX_MULTIPLEXED_ORIGINS: usize = 1024;
-
-const MAX_IDLE_H1_SLOT_KEYS: usize = 1024;
+const MAX_ORIGINS: usize = 1024;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IdleTimeouts {
@@ -80,71 +78,125 @@ struct Entry<T> {
     last_used: Instant,
 }
 
-#[derive(Default)]
-struct Slot {
-    mux: Option<Entry<(Mux, u64)>>,
-    idle: Vec<Entry<BoxedIo>>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Protocol {
+    Unknown,
+    Http1,
+    Multiplexed,
 }
 
-impl Slot {
-    fn len(&self) -> usize {
+struct Origin {
+    mux: Option<Entry<(Mux, u64)>>,
+    idle: Vec<Entry<BoxedIo>>,
+    protocol: Protocol,
+    gate: Option<Arc<tokio::sync::Mutex<()>>>,
+    h1_slots: Option<Arc<tokio::sync::Semaphore>>,
+    touched: u64,
+}
+
+impl Origin {
+    fn new() -> Self {
+        Self {
+            mux: None,
+            idle: Vec::new(),
+            protocol: Protocol::Unknown,
+            gate: None,
+            h1_slots: None,
+            touched: 0,
+        }
+    }
+
+    fn connections(&self) -> usize {
         usize::from(self.mux.is_some()) + self.idle.len()
+    }
+
+    fn is_unused(&self) -> bool {
+        self.connections() == 0
+            && self.gate.as_ref().is_none_or(|g| Arc::strong_count(g) == 1)
+            && self
+                .h1_slots
+                .as_ref()
+                .is_none_or(|s| Arc::strong_count(s) == 1)
+    }
+}
+
+#[derive(Default)]
+struct Origins {
+    map: HashMap<Arc<PoolKey>, Origin>,
+    clock: u64,
+}
+
+impl Origins {
+    fn origin(&mut self, key: &PoolKey) -> &mut Origin {
+        self.clock += 1;
+        let clock = self.clock;
+        if !self.map.contains_key(key) {
+            if self.map.len() >= MAX_ORIGINS {
+                let oldest = self
+                    .map
+                    .iter()
+                    .filter(|(_, origin)| origin.is_unused())
+                    .min_by_key(|(_, origin)| origin.touched)
+                    .map(|(key, _)| key.clone());
+                if let Some(oldest) = oldest {
+                    self.map.remove(&oldest);
+                }
+            }
+            self.map.insert(Arc::new(key.clone()), Origin::new());
+        }
+        let origin = self.map.get_mut(key).expect("just inserted");
+        origin.touched = clock;
+        origin
     }
 }
 
 pub(crate) struct ConnectionPool {
-    slots: Mutex<HashMap<PoolKey, Slot>>,
+    origins: Mutex<Origins>,
     max_size: usize,
     timeouts: IdleTimeouts,
     next_id: AtomicU64,
-    multiplexed: Mutex<HashMap<PoolKey, Arc<tokio::sync::Mutex<()>>>>,
-    probing: Mutex<HashMap<PoolKey, Arc<tokio::sync::Mutex<()>>>>,
-    h1_known: Mutex<HashSet<PoolKey>>,
-    h1_slots: Mutex<HashMap<PoolKey, Arc<tokio::sync::Semaphore>>>,
 }
 
 impl ConnectionPool {
     pub fn new(max_size: usize, timeouts: IdleTimeouts) -> Self {
         Self {
-            slots: Mutex::new(HashMap::new()),
+            origins: Mutex::default(),
             max_size,
             timeouts,
             next_id: AtomicU64::new(0),
-            multiplexed: Mutex::new(HashMap::new()),
-            probing: Mutex::new(HashMap::new()),
-            h1_known: Mutex::new(HashSet::new()),
-            h1_slots: Mutex::new(HashMap::new()),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<PoolKey, Slot>> {
-        crate::util::lock_recover(&self.slots)
+    fn lock(&self) -> MutexGuard<'_, Origins> {
+        crate::util::lock_recover(&self.origins)
     }
 
-    fn prune(&self, map: &mut HashMap<PoolKey, Slot>) {
+    fn prune(&self, origins: &mut Origins) {
         let now = Instant::now();
-        map.retain(|_, slot| {
-            slot.idle
+        let mut total = 0;
+        for origin in origins.map.values_mut() {
+            origin
+                .idle
                 .retain(|e| self.timeouts.h1_fresh(e.last_used, now));
-            if slot
+            if origin
                 .mux
                 .as_ref()
                 .is_some_and(|e| !self.timeouts.mux_fresh(e.last_used, now))
             {
-                slot.mux = None;
+                origin.mux = None;
             }
-            slot.len() > 0
-        });
-        let total: usize = map.values().map(Slot::len).sum();
+            total += origin.connections();
+        }
         if total < self.max_size {
             return;
         }
         for _ in 0..total + 1 - self.max_size {
-            let oldest = map
+            let oldest = origins
+                .map
                 .iter()
-                .flat_map(|(k, slot)| {
-                    let mux = slot.mux.as_ref().map(|e| e.last_used);
-                    let idle = slot.idle.iter().map(|e| e.last_used);
+                .flat_map(|(k, origin)| {
+                    let mux = origin.mux.as_ref().map(|e| e.last_used);
+                    let idle = origin.idle.iter().map(|e| e.last_used);
                     mux.into_iter().chain(idle).map(move |t| (t, k))
                 })
                 .min_by_key(|(t, _)| *t)
@@ -152,46 +204,37 @@ impl ConnectionPool {
             let Some((t, key)) = oldest else {
                 break;
             };
-            let Some(slot) = map.get_mut(&key) else {
+            let Some(origin) = origins.map.get_mut(&key) else {
                 continue;
             };
-            if slot.mux.as_ref().is_some_and(|e| e.last_used == t) {
-                slot.mux = None;
-            } else if let Some(pos) = slot.idle.iter().position(|e| e.last_used == t) {
-                slot.idle.remove(pos);
-            }
-            if slot.len() == 0 {
-                map.remove(&key);
+            if origin.mux.as_ref().is_some_and(|e| e.last_used == t) {
+                origin.mux = None;
+            } else if let Some(pos) = origin.idle.iter().position(|e| e.last_used == t) {
+                origin.idle.remove(pos);
             }
         }
     }
 
     pub fn take_h1(&self, key: &PoolKey) -> Option<(BoxedIo, ConnInfo)> {
-        let mut map = self.lock();
-        let slot = map.get_mut(key)?;
+        let mut origins = self.lock();
+        let origin = origins.map.get_mut(key)?;
         let now = Instant::now();
-        let mut found = None;
-        while let Some(entry) = slot.idle.pop() {
+        while let Some(entry) = origin.idle.pop() {
             if self.timeouts.h1_fresh(entry.last_used, now) {
-                found = Some((entry.conn, entry.info));
-                break;
+                return Some((entry.conn, entry.info));
             }
         }
-        if slot.len() == 0 {
-            map.remove(key);
-        }
-        found
+        None
     }
 
-    pub fn put_h1(&self, key: PoolKey, conn: BoxedIo, info: ConnInfo) {
-        #[allow(clippy::significant_drop_tightening)]
-        let mut map = self.lock();
-        self.prune(&mut map);
-        let slot = map.entry(key).or_default();
-        if slot.idle.len() >= MAX_IDLE_H1_PER_ORIGIN {
+    pub fn put_h1(&self, key: &PoolKey, conn: BoxedIo, info: ConnInfo) {
+        let mut origins = self.lock();
+        self.prune(&mut origins);
+        let origin = origins.origin(key);
+        if origin.idle.len() >= MAX_IDLE_H1_PER_ORIGIN {
             return;
         }
-        slot.idle.push(Entry {
+        origin.idle.push(Entry {
             conn,
             info,
             last_used: Instant::now(),
@@ -199,15 +242,11 @@ impl ConnectionPool {
     }
 
     pub fn get_mux(&self, key: &PoolKey) -> Option<PooledMux> {
-        #[allow(clippy::significant_drop_tightening)]
-        let mut map = self.lock();
-        let slot = map.get_mut(key)?;
-        let entry = slot.mux.as_mut()?;
+        let mut origins = self.lock();
+        let origin = origins.map.get_mut(key)?;
+        let entry = origin.mux.as_mut()?;
         if !self.timeouts.mux_fresh(entry.last_used, Instant::now()) {
-            slot.mux = None;
-            if slot.len() == 0 {
-                map.remove(key);
-            }
+            origin.mux = None;
             return None;
         }
         entry.last_used = Instant::now();
@@ -219,13 +258,12 @@ impl ConnectionPool {
         })
     }
 
-    pub fn put_mux(&self, key: PoolKey, mux: Mux, info: ConnInfo) -> Option<u64> {
-        self.set_multiplexed(&key, true);
-        #[allow(clippy::significant_drop_tightening)]
-        let mut map = self.lock();
-        self.prune(&mut map);
-        let slot = map.entry(key).or_default();
-        let current_is_h3 = slot
+    pub fn put_mux(&self, key: &PoolKey, mux: Mux, info: ConnInfo) -> Option<u64> {
+        let mut origins = self.lock();
+        self.prune(&mut origins);
+        let origin = origins.origin(key);
+        origin.protocol = Protocol::Multiplexed;
+        let current_is_h3 = origin
             .mux
             .as_ref()
             .is_some_and(|e| matches!(e.conn.0, Mux::H3(_)));
@@ -233,7 +271,7 @@ impl ConnectionPool {
             return None;
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        slot.mux = Some(Entry {
+        origin.mux = Some(Entry {
             conn: (mux, id),
             info,
             last_used: Instant::now(),
@@ -242,58 +280,34 @@ impl ConnectionPool {
     }
 
     pub fn remove_mux(&self, key: &PoolKey, id: u64) {
-        let mut map = self.lock();
-        if let Some(slot) = map.get_mut(key) {
-            if slot.mux.as_ref().is_some_and(|e| e.conn.1 == id) {
-                slot.mux = None;
-            }
-            if slot.len() == 0 {
-                map.remove(key);
-            }
+        if let Some(origin) = self.lock().map.get_mut(key)
+            && origin.mux.as_ref().is_some_and(|e| e.conn.1 == id)
+        {
+            origin.mux = None;
         }
     }
 
     pub fn has_h3(&self, key: &PoolKey) -> bool {
         self.lock()
+            .map
             .get(key)
-            .and_then(|slot| slot.mux.as_ref())
+            .and_then(|origin| origin.mux.as_ref())
             .is_some_and(|entry| matches!(entry.conn.0, Mux::H3(_)))
     }
 
     pub fn set_multiplexed(&self, key: &PoolKey, multiplexed: bool) {
-        crate::util::lock_recover(&self.probing).remove(key);
-        {
-            let mut h1 = crate::util::lock_recover(&self.h1_known);
-            if multiplexed {
-                h1.remove(key);
-            } else {
-                if h1.len() >= MAX_MULTIPLEXED_ORIGINS {
-                    h1.clear();
-                }
-                h1.insert(key.clone());
-            }
-        }
-        let mut known = crate::util::lock_recover(&self.multiplexed);
-        if !multiplexed {
-            known.remove(key);
-            return;
-        }
-        if known.contains_key(key) {
-            return;
-        }
-        if known.len() >= MAX_MULTIPLEXED_ORIGINS {
-            known.retain(|_, gate| Arc::strong_count(gate) > 1);
-            if known.len() >= MAX_MULTIPLEXED_ORIGINS {
-                if let Some(oldest) = known.keys().next().cloned() {
-                    known.remove(&oldest);
-                }
-            }
-        }
-        known.insert(key.clone(), Arc::default());
+        self.lock().origin(key).protocol = if multiplexed {
+            Protocol::Multiplexed
+        } else {
+            Protocol::Http1
+        };
     }
 
     pub fn is_multiplexed(&self, key: &PoolKey) -> bool {
-        crate::util::lock_recover(&self.multiplexed).contains_key(key)
+        self.lock()
+            .map
+            .get(key)
+            .is_some_and(|origin| origin.protocol == Protocol::Multiplexed)
     }
 
     pub async fn h1_slot(
@@ -301,16 +315,12 @@ impl ConnectionPool {
         key: &PoolKey,
         limit: usize,
     ) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        let semaphore = {
-            let mut slots = crate::util::lock_recover(&self.h1_slots);
-            if slots.len() >= MAX_IDLE_H1_SLOT_KEYS {
-                slots.retain(|_, slots| Arc::strong_count(slots) > 1);
-            }
-            slots
-                .entry(key.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(limit)))
-                .clone()
-        };
+        let semaphore = self
+            .lock()
+            .origin(key)
+            .h1_slots
+            .get_or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(limit)))
+            .clone();
         semaphore.acquire_owned().await.ok()
     }
 
@@ -319,27 +329,22 @@ impl ConnectionPool {
         key: &PoolKey,
         may_multiplex: bool,
     ) -> Option<OwnedMutexGuard<()>> {
-        let known = crate::util::lock_recover(&self.multiplexed)
-            .get(key)
-            .cloned();
-        if let Some(gate) = known {
-            return Some(gate.lock_owned().await);
-        }
-        if !may_multiplex || crate::util::lock_recover(&self.h1_known).contains(key) {
-            return None;
-        }
         let gate = {
-            let mut probing = crate::util::lock_recover(&self.probing);
-            if probing.len() >= MAX_MULTIPLEXED_ORIGINS {
-                probing.retain(|_, gate| Arc::strong_count(gate) > 1);
+            let mut origins = self.lock();
+            let origin = origins.origin(key);
+            match origin.protocol {
+                Protocol::Http1 => return None,
+                Protocol::Unknown if !may_multiplex => return None,
+                _ => origin.gate.get_or_insert_with(Arc::default).clone(),
             }
-            probing.entry(key.clone()).or_default().clone()
         };
         let turn = gate.lock_owned().await;
-        if crate::util::lock_recover(&self.h1_known).contains(key) {
-            return None;
-        }
-        Some(turn)
+        let http1 = self
+            .lock()
+            .map
+            .get(key)
+            .is_some_and(|origin| origin.protocol == Protocol::Http1);
+        (!http1).then_some(turn)
     }
 
     pub fn clear(&self) {
@@ -347,12 +352,17 @@ impl ConnectionPool {
     }
 
     pub fn take_all(&self) -> Taken {
-        Taken {
-            _slots: std::mem::take(&mut *self.lock()),
+        let mut taken = Taken::default();
+        for origin in self.lock().map.values_mut() {
+            taken.mux.extend(origin.mux.take());
+            taken.idle.append(&mut origin.idle);
         }
+        taken
     }
 }
 
+#[derive(Default)]
 pub(crate) struct Taken {
-    _slots: HashMap<PoolKey, Slot>,
+    mux: Vec<Entry<(Mux, u64)>>,
+    idle: Vec<Entry<BoxedIo>>,
 }

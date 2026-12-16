@@ -1,11 +1,11 @@
 use http::{Method, Uri};
 
 use super::order_tables::{
-    CHROMIUM_NAV, CHROMIUM_NETWORK_TAIL, CUSTOM, FIREFOX_CORS, FIREFOX_NAV, FIREFOX_REDIRECT,
-    OKHTTP, OKHTTP_IF_ABSENT, SAFARI_SONOMA_BODY, SAFARI_SONOMA_GET, SAFARI_SONOMA_GET_REFERER,
-    SAFARI_SONOMA_H3_BODY, SAFARI_SONOMA_H3_GET, SAFARI_SONOMA_H3_GET_REFERER,
-    SAFARI_SONOMA_LEGACY_BODY, SAFARI_SONOMA_LEGACY_FIRST, SAFARI_SONOMA_LEGACY_GET,
-    SAFARI_SONOMA_LEGACY_GET_REFERER,
+    CHROMIUM_NAV, CHROMIUM_NETWORK_TAIL, CHROMIUM_SERVICE_WORKER, CUSTOM, FIREFOX_CORS,
+    FIREFOX_NAV, FIREFOX_REDIRECT, OKHTTP, OKHTTP_IF_ABSENT, SAFARI_SONOMA_BODY, SAFARI_SONOMA_GET,
+    SAFARI_SONOMA_GET_REFERER, SAFARI_SONOMA_H3_BODY, SAFARI_SONOMA_H3_GET,
+    SAFARI_SONOMA_H3_GET_REFERER, SAFARI_SONOMA_LEGACY_BODY, SAFARI_SONOMA_LEGACY_FIRST,
+    SAFARI_SONOMA_LEGACY_GET, SAFARI_SONOMA_LEGACY_GET_REFERER,
 };
 use super::util::{header_value, is_get_or_head};
 use super::{AddedHints, Family, HeaderInput, Mode, PageRequest, Protocol, RequestContext};
@@ -84,6 +84,10 @@ pub(super) fn order_headers(
     restarted: bool,
 ) {
     let (mode, redirected) = (context.mode, context.redirected);
+    if family == Family::Chromium && context.page_request == PageRequest::ServiceWorker {
+        sort_into(headers, CHROMIUM_SERVICE_WORKER);
+        return;
+    }
     if family == Family::Chromium && mode == Mode::Cors {
         let order = chromium_blink_order(
             headers,
@@ -215,15 +219,13 @@ fn chromium_blink_order(
             .map(|n| n.to_string())
             .collect::<Vec<_>>(),
     );
-    if origin_from_redirect {
-        if let Some(origin) = order.iter().position(|n| n == "origin") {
-            let origin = order.remove(origin);
-            let dest = order
-                .iter()
-                .position(|n| n == "sec-fetch-dest")
-                .map_or(order.len(), |p| p + 1);
-            order.insert(dest, origin);
-        }
+    if origin_from_redirect && let Some(origin) = order.iter().position(|n| n == "origin") {
+        let origin = order.remove(origin);
+        let dest = order
+            .iter()
+            .position(|n| n == "sec-fetch-dest")
+            .map_or(order.len(), |p| p + 1);
+        order.insert(dest, origin);
     }
     order
 }

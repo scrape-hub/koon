@@ -76,7 +76,7 @@ Koon$clear_cookies <- function() invisible(.Call(wrap__Koon__clear_cookies, self
 
 Koon$close <- function() invisible(.Call(wrap__Koon__close, self))
 
-Koon$shutdown <- function() invisible(.Call(wrap__Koon__shutdown, self))
+Koon$shutdown <- function() .Call(wrap__Koon__shutdown, self)
 
 #' @export
 `$.Koon` <- function (self, name) { func <- Koon[[name]]; environment(func) <- environment(); func }

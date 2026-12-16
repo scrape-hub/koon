@@ -7,96 +7,58 @@ use crate::profile::{BrowserProfile, UaClientHints};
 
 const MAX_CLIENT_HINT_ORIGINS: usize = 10_000;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
-pub enum Hint {
-    DeviceMemoryLegacy,
-    DeviceMemory,
-    DprLegacy,
-    Dpr,
-    ViewportWidthLegacy,
-    ViewportWidth,
-    ViewportHeight,
-    Rtt,
-    Downlink,
-    Ect,
-    Ua,
-    UaMobile,
-    UaFullVersion,
-    UaArch,
-    UaPlatform,
-    UaPlatformVersion,
-    UaModel,
-    UaBitness,
-    UaWoW64,
-    UaFullVersionList,
-    UaFormFactors,
-    PrefersColorScheme,
-    PrefersReducedMotion,
-    PrefersReducedTransparency,
+macro_rules! hints {
+    ($($variant:ident => $header:literal,)*) => {
+        #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
+        pub enum Hint {
+            $($variant),*
+        }
+
+        impl Hint {
+            pub(crate) const ALL: [Self; [$($header),*].len()] = [$(Self::$variant),*];
+
+            pub const fn header(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $header),*
+                }
+            }
+        }
+    };
+}
+
+hints! {
+    DeviceMemoryLegacy => "device-memory",
+    DeviceMemory => "sec-ch-device-memory",
+    DprLegacy => "dpr",
+    Dpr => "sec-ch-dpr",
+    ViewportWidthLegacy => "viewport-width",
+    ViewportWidth => "sec-ch-viewport-width",
+    ViewportHeight => "sec-ch-viewport-height",
+    Rtt => "rtt",
+    Downlink => "downlink",
+    Ect => "ect",
+    Ua => "sec-ch-ua",
+    UaMobile => "sec-ch-ua-mobile",
+    UaFullVersion => "sec-ch-ua-full-version",
+    UaArch => "sec-ch-ua-arch",
+    UaPlatform => "sec-ch-ua-platform",
+    UaPlatformVersion => "sec-ch-ua-platform-version",
+    UaModel => "sec-ch-ua-model",
+    UaBitness => "sec-ch-ua-bitness",
+    UaWoW64 => "sec-ch-ua-wow64",
+    UaFullVersionList => "sec-ch-ua-full-version-list",
+    UaFormFactors => "sec-ch-ua-form-factors",
+    PrefersColorScheme => "sec-ch-prefers-color-scheme",
+    PrefersReducedMotion => "sec-ch-prefers-reduced-motion",
+    PrefersReducedTransparency => "sec-ch-prefers-reduced-transparency",
 }
 
 impl Hint {
-    const ALL: [Self; 24] = [
-        Self::DeviceMemoryLegacy,
-        Self::DeviceMemory,
-        Self::DprLegacy,
-        Self::Dpr,
-        Self::ViewportWidthLegacy,
-        Self::ViewportWidth,
-        Self::ViewportHeight,
-        Self::Rtt,
-        Self::Downlink,
-        Self::Ect,
-        Self::Ua,
-        Self::UaMobile,
-        Self::UaFullVersion,
-        Self::UaArch,
-        Self::UaPlatform,
-        Self::UaPlatformVersion,
-        Self::UaModel,
-        Self::UaBitness,
-        Self::UaWoW64,
-        Self::UaFullVersionList,
-        Self::UaFormFactors,
-        Self::PrefersColorScheme,
-        Self::PrefersReducedMotion,
-        Self::PrefersReducedTransparency,
-    ];
-
     pub fn feature(self) -> String {
         let header = self.header();
         match header.strip_prefix("sec-ch-") {
             Some(rest) => format!("ch-{rest}"),
             None => format!("ch-{header}"),
-        }
-    }
-
-    pub const fn header(self) -> &'static str {
-        match self {
-            Self::DeviceMemoryLegacy => "device-memory",
-            Self::DeviceMemory => "sec-ch-device-memory",
-            Self::DprLegacy => "dpr",
-            Self::Dpr => "sec-ch-dpr",
-            Self::ViewportWidthLegacy => "viewport-width",
-            Self::ViewportWidth => "sec-ch-viewport-width",
-            Self::ViewportHeight => "sec-ch-viewport-height",
-            Self::Rtt => "rtt",
-            Self::Downlink => "downlink",
-            Self::Ect => "ect",
-            Self::Ua => "sec-ch-ua",
-            Self::UaMobile => "sec-ch-ua-mobile",
-            Self::UaFullVersion => "sec-ch-ua-full-version",
-            Self::UaArch => "sec-ch-ua-arch",
-            Self::UaPlatform => "sec-ch-ua-platform",
-            Self::UaPlatformVersion => "sec-ch-ua-platform-version",
-            Self::UaModel => "sec-ch-ua-model",
-            Self::UaBitness => "sec-ch-ua-bitness",
-            Self::UaWoW64 => "sec-ch-ua-wow64",
-            Self::UaFullVersionList => "sec-ch-ua-full-version-list",
-            Self::UaFormFactors => "sec-ch-ua-form-factors",
-            Self::PrefersColorScheme => "sec-ch-prefers-color-scheme",
-            Self::PrefersReducedMotion => "sec-ch-prefers-reduced-motion",
-            Self::PrefersReducedTransparency => "sec-ch-prefers-reduced-transparency",
         }
     }
 
@@ -150,10 +112,10 @@ pub fn parse_accept_ch(value: &str) -> Option<Vec<Hint>> {
         if !is_sf_token(token) {
             return None;
         }
-        if let Some(hint) = Hint::from_header(token) {
-            if !hints.contains(&hint) {
-                hints.push(hint);
-            }
+        if let Some(hint) = Hint::from_header(token)
+            && !hints.contains(&hint)
+        {
+            hints.push(hint);
         }
     }
     hints.sort_unstable();
@@ -278,16 +240,15 @@ impl ClientHintsState {
             .unwrap_or_default()
     }
 
-    pub fn persist(&self, origin: &str, accept_ch: &str) {
-        let Some(hints) = parse_accept_ch(accept_ch) else {
-            return;
-        };
+    pub fn persist(&self, origin: &str, accept_ch: &str) -> Option<Vec<Hint>> {
+        let hints = parse_accept_ch(accept_ch)?;
         let mut persisted = crate::util::lock_recover(&self.persisted);
         if hints.is_empty() {
             persisted.pop(origin);
         } else {
-            persisted.put(origin.to_string(), hints);
+            persisted.put(origin.to_string(), hints.clone());
         }
+        Some(hints)
     }
 
     pub fn farbling_index(&self, site: &str, n: usize) -> usize {
@@ -410,10 +371,10 @@ pub fn hint_value(
             .map(|(_, v)| v.clone())
     };
     let ua: &UaClientHints = profile.ua_client_hints.as_ref()?;
-    if let Some(sent) = &ua.sent_hints {
-        if !sent.iter().any(|h| h.eq_ignore_ascii_case(hint.header())) {
-            return None;
-        }
+    if let Some(sent) = &ua.sent_hints
+        && !sent.iter().any(|h| h.eq_ignore_ascii_case(hint.header()))
+    {
+        return None;
     }
     let mobile = header("sec-ch-ua-mobile").as_deref() == Some("?1");
     let android = header("sec-ch-ua-platform").as_deref() == Some("\"Android\"");
@@ -505,13 +466,13 @@ impl super::Client {
         }
         let accept_ch = combined(&response.headers, "accept-ch")?;
         let origin = origin_of(url);
-        let before = self.client_hints.persisted(&origin);
-        self.client_hints.persist(&origin, &accept_ch);
+        let before = self.session.client_hints.persisted(&origin);
+        let asked = self.session.client_hints.persist(&origin, &accept_ch);
 
         if restarted.contains(&origin) {
             return None;
         }
-        let asked = parse_accept_ch(&accept_ch)?;
+        let asked = asked?;
         let critical = parse_accept_ch(&combined(&response.headers, "critical-ch")?)?;
         let host = url.host().unwrap_or("");
         let missing = critical.iter().any(|hint| {
@@ -519,7 +480,8 @@ impl super::Client {
                 && !hint.by_default()
                 && !before.contains(hint)
                 && header_value(&response.request_headers, hint.header()).is_none()
-                && hint_value(*hint, &self.profile, &self.client_hints, host, true).is_some()
+                && hint_value(*hint, &self.profile, &self.session.client_hints, host, true)
+                    .is_some()
         });
         missing.then_some(origin)
     }

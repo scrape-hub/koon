@@ -1,6 +1,8 @@
 mod cache;
 mod native;
 mod resolver;
+mod system;
+mod wire;
 
 pub use native::NativeHttpsResolver;
 pub use resolver::{DohConfig, DohResolver, HttpsRecord};

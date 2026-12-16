@@ -1,17 +1,17 @@
 use crate::Error;
 
 use super::chrome::{
-    ANDROID_DEVICE, CHROMIUM_ACCEPT_ENCODING_NO_ZSTD, ChromiumHeaders, ChromiumUaClientHints,
-    chrome_http2, chromium_headers, chromium_quic, chromium_tls, chromium_ua_client_hints_on,
-    set_header,
+    ANDROID_DEVICE, BrandVersion, Brands, ChromiumRelease, ChromiumVariant, Device, HintOverrides,
+    chromium_profile,
 };
-use super::{BrowserProfile, HeaderFamily, LanguageSource, Os, last_row, table_version};
+use super::releases::{OPERA_MOBILE_SINCE_BRANDS_CHROMIUM_FIRST, OPERA_MOBILE_SINCE_CHROME_HTTP2};
+use super::{BrowserProfile, LanguageSource, Os, last_row, table_version};
 
 /// Opera for Android profile factory.
 ///
 /// Sends Chrome on Android's fingerprint without `trust_anchors` or the server padding trial, with
-/// its own User-Agent, brands, client hints and an `ENABLE_PUSH`-free HTTP/2 SETTINGS. Numbered
-/// apart from desktop Opera (profiles are named `opera-mobile102`); Android only.
+/// its own User-Agent, brands and client hints; 102 also with an `ENABLE_PUSH`-free HTTP/2 SETTINGS.
+/// Numbered apart from desktop Opera (profiles are named `opera-mobile102`); Android only.
 pub struct OperaMobile;
 
 pub(super) use super::releases::OPERA_MOBILE_CHROMIUM;
@@ -52,64 +52,58 @@ impl OperaMobile {
     }
 }
 
-fn opera_mobile_brands(versions: [&str; 4]) -> String {
-    let [mobile, opera, chromium, grease] = versions;
-    format!(
-        "\"OperaMobile\";v=\"{mobile}\", \"Opera\";v=\"{opera}\", \"Chromium\";v=\"{chromium}\", \" Not A;Brand\";v=\"{grease}\""
-    )
+const OPERA_MOBILE: ChromiumVariant = ChromiumVariant {
+    brand: "OperaMobile",
+    brands: Brands::OperaMobile {
+        chromium_first: true,
+    },
+    brand_version: BrandVersion::Major,
+    ua_infix: None,
+    ua_suffix: Some(" OPR/"),
+    ua_suffix_android: None,
+    jxl: true,
+    signed_exchange: true,
+    zstd: false,
+    accept_language: "en-US,en;q=0.9",
+    sec_gpc: false,
+    language: opera_android_language,
+    farble_accept_language: false,
+    quic: true,
+    field_trials: false,
+    device: opera_mobile_device,
+    hints: HintOverrides {
+        platform_version: Some("17"),
+        no_form_factors: true,
+        ..HintOverrides::NONE
+    },
+    http2_without_push: false,
+};
+
+fn opera_android_language(_: Os) -> LanguageSource {
+    LanguageSource::OperaAndroid
+}
+
+fn opera_mobile_device(_: Os) -> Option<Device> {
+    Some(ANDROID_DEVICE.with_viewport(OPERA_MOBILE_VIEWPORT_PX))
 }
 
 fn opera_mobile_profile(
     row: (u32, u32, u32, &'static str, &'static str, &'static str),
 ) -> BrowserProfile {
     let (major, chromium, opera, full, opera_full, chromium_full) = row;
-    let tls = chromium_tls(chromium, None);
-    let mut headers = chromium_headers(ChromiumHeaders {
-        os: Os::Android,
+    let variant = ChromiumVariant {
+        brands: Brands::OperaMobile {
+            chromium_first: major >= OPERA_MOBILE_SINCE_BRANDS_CHROMIUM_FIRST,
+        },
+        http2_without_push: major < OPERA_MOBILE_SINCE_CHROME_HTTP2,
+        ..OPERA_MOBILE
+    };
+    let release = ChromiumRelease {
         chromium_major: chromium,
-        brand: "OperaMobile",
         brand_major: major,
-        ua_product: &format!(" OPR/{major}.0.0.0"),
-    });
-    set_header(
-        &mut headers,
-        "sec-ch-ua",
-        opera_mobile_brands([
-            &major.to_string(),
-            &opera.to_string(),
-            &chromium.to_string(),
-            "99",
-        ]),
-    );
-    set_header(
-        &mut headers,
-        "accept-encoding",
-        CHROMIUM_ACCEPT_ENCODING_NO_ZSTD,
-    );
-    let mut hints = chromium_ua_client_hints_on(ChromiumUaClientHints {
-        os: Os::Android,
-        chromium_major: chromium,
-        brand: "OperaMobile",
         brand_full: full,
         chromium_full,
-        device: Some(ANDROID_DEVICE),
-    });
-    hints.full_version_list = opera_mobile_brands([full, opera_full, chromium_full, "99.0.0.0"]);
-    hints.platform_version = "17".into();
-    hints.form_factors = Vec::new();
-    hints.viewport_px = OPERA_MOBILE_VIEWPORT_PX;
-    let mut http2 = chrome_http2();
-    http2.enable_push = None;
-    http2.max_concurrent_streams = Some(1000);
-    BrowserProfile {
-        farble_accept_language: false,
-        multipart: Some(crate::BoundaryStyle::WebKit),
-        language_source: Some(LanguageSource::OperaAndroid),
-        header_family: Some(HeaderFamily::Chromium),
-        ua_client_hints: Some(hints),
-        quic: Some(chromium_quic(&tls)),
-        tls,
-        http2,
-        headers,
-    }
+        opera: Some((opera, opera_full)),
+    };
+    chromium_profile(&variant, &release, Os::Android, None)
 }

@@ -240,7 +240,7 @@ impl FromStr for TrustAnchorId {
     /// Parses hex digits of either case; [`Error::Config`] unless they encode 1 to 255 bytes.
     fn from_str(hex: &str) -> Result<Self, Error> {
         let invalid = || Error::Config(format!("invalid trust anchor ID: '{hex}'"), None);
-        if hex.len() % 2 != 0 {
+        if !hex.len().is_multiple_of(2) {
             return Err(invalid());
         }
         let bytes = (0..hex.len())

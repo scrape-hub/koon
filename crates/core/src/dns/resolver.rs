@@ -6,15 +6,11 @@ use std::time::Duration;
 
 use btls::ssl::{SslConnector, SslMethod, SslVerifyMode};
 use btls::x509::X509;
-use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query};
-use hickory_proto::rr::rdata::svcb::{SVCB, SvcParamKey, SvcParamValue};
-use hickory_proto::rr::record_data::RData;
-use hickory_proto::rr::{DNSClass, Name, RecordType};
-use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
 use tokio::net::TcpStream;
 use tokio_btls::SslStream;
 
 use super::cache::HttpsRecordCache;
+use super::wire::{RecordType, Response, build_query, parse_response};
 use crate::Error;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -178,17 +174,12 @@ impl DohResolver {
         let fqdn = ensure_fqdn(hostname);
         let (a, aaaa) = tokio::join!(
             self.doh_query(&fqdn, RecordType::A),
-            self.doh_query(&fqdn, RecordType::AAAA),
+            self.doh_query(&fqdn, RecordType::Aaaa),
         );
         let addrs: Vec<IpAddr> = [&a, &aaaa]
             .into_iter()
             .flatten()
-            .flat_map(Message::answers)
-            .filter_map(|record| match record.data() {
-                RData::A(a) => Some(IpAddr::V4(a.0)),
-                RData::AAAA(aaaa) => Some(IpAddr::V6(aaaa.0)),
-                _ => None,
-            })
+            .flat_map(|response| response.addrs.iter().copied())
             .collect();
         if !addrs.is_empty() {
             return Ok(addrs);
@@ -229,27 +220,22 @@ impl DohResolver {
         self.https_cache
             .get_or_insert_with(hostname, || async {
                 let fqdn = ensure_fqdn(hostname);
-                let msg = self.doh_query(&fqdn, RecordType::HTTPS).await?;
-                Ok(parse_https_answers(&msg))
+                Ok(self.doh_query(&fqdn, RecordType::Https).await?.https)
             })
             .await
     }
 
-    async fn doh_query(&self, fqdn: &str, rtype: RecordType) -> Result<Message, Error> {
-        let wire = build_dns_wire(fqdn, rtype)?;
-        let response_bytes = self.doh_h2_post(&wire).await?;
-        Message::from_bytes(&response_bytes).map_err(|e| {
-            let message = format!("Failed to parse DNS response: {e}");
-            Error::Dns(message, crate::error::boxed(e))
-        })
+    async fn doh_query(&self, fqdn: &str, rtype: RecordType) -> Result<Response, Error> {
+        let wire = build_query(fqdn, rtype)?;
+        parse_response(&self.doh_h2_post(&wire).await?)
     }
 
     async fn get_or_connect_h2(&self) -> Result<http2::client::SendRequest<bytes::Bytes>, Error> {
         let current = crate::util::lock_recover(&self.h2_sender).clone();
-        if let Some(sender) = current {
-            if let Ok(sender) = sender.ready().await {
-                return Ok(sender);
-            }
+        if let Some(sender) = current
+            && let Ok(sender) = sender.ready().await
+        {
+            return Ok(sender);
         }
         let sender = tokio::time::timeout(CONNECT_TIMEOUT, self.connect_h2())
             .await
@@ -351,84 +337,6 @@ impl DohResolver {
         .await
         .map_err(|_| Error::Dns("DoH request timed out".into(), None))?
     }
-}
-
-pub(super) fn parse_https_answers(msg: &Message) -> Vec<HttpsRecord> {
-    let mut services: Vec<&SVCB> = msg
-        .answers()
-        .iter()
-        .filter_map(|record| match record.data() {
-            RData::HTTPS(https) => Some(&https.0),
-            _ => None,
-        })
-        .filter(|svcb| svcb.svc_priority() != 0)
-        .collect();
-    services.sort_by_key(|svcb| svcb.svc_priority());
-    services.into_iter().map(https_record).collect()
-}
-
-fn https_record(svcb: &SVCB) -> HttpsRecord {
-    let mut alpn = Vec::new();
-    let mut ech_config_list = None;
-    let mut port = None;
-    let mut ipv4hint = Vec::new();
-    let mut ipv6hint = Vec::new();
-
-    for (key, value) in svcb.svc_params() {
-        match (key, value) {
-            (SvcParamKey::Alpn, SvcParamValue::Alpn(a)) => {
-                alpn = a.0.clone();
-            }
-            (SvcParamKey::EchConfigList, SvcParamValue::EchConfigList(e)) => {
-                ech_config_list = Some(e.0.clone());
-            }
-            (SvcParamKey::Port, SvcParamValue::Port(p)) => {
-                port = Some(*p);
-            }
-            (SvcParamKey::Ipv4Hint, SvcParamValue::Ipv4Hint(hint)) => {
-                ipv4hint = hint.0.iter().map(|a| a.0).collect();
-            }
-            (SvcParamKey::Ipv6Hint, SvcParamValue::Ipv6Hint(hint)) => {
-                ipv6hint = hint.0.iter().map(|a| a.0).collect();
-            }
-            _ => {}
-        }
-    }
-
-    HttpsRecord {
-        ech_config_list,
-        alpn,
-        port,
-        ipv4hint,
-        ipv6hint,
-    }
-}
-
-pub(super) fn build_dns_wire(fqdn: &str, rtype: RecordType) -> Result<Vec<u8>, Error> {
-    let name = Name::from_str(fqdn).map_err(|e| {
-        let message = format!("Invalid DNS name '{fqdn}': {e}");
-        Error::Dns(message, crate::error::boxed(e))
-    })?;
-
-    let mut msg = Message::new();
-    msg.set_id(rand::random::<u16>());
-    msg.set_message_type(MessageType::Query);
-    msg.set_op_code(OpCode::Query);
-    msg.set_recursion_desired(true);
-
-    let mut query = Query::query(name, rtype);
-    query.set_query_class(DNSClass::IN);
-    msg.add_query(query);
-
-    let mut edns = Edns::new();
-    edns.set_version(0);
-    edns.set_max_payload(1232);
-    *msg.extensions_mut() = Some(edns);
-
-    msg.to_bytes().map_err(|e| {
-        let message = format!("Failed to encode DNS query: {e}");
-        Error::Dns(message, crate::error::boxed(e))
-    })
 }
 
 pub(super) fn ensure_fqdn(hostname: &str) -> String {

@@ -3,16 +3,7 @@ use std::borrow::Cow;
 use crate::quic::{QuicConfig, QuicStack};
 use crate::tls::config::{TlsConfig, TrustAnchorOrder};
 
-const CHROMIUM_QUIC_SIGALGS: &str = "\
-ecdsa_secp256r1_sha256:\
-rsa_pss_rsae_sha256:\
-rsa_pkcs1_sha256:\
-ecdsa_secp384r1_sha384:\
-rsa_pss_rsae_sha384:\
-rsa_pkcs1_sha384:\
-rsa_pss_rsae_sha512:\
-rsa_pkcs1_sha512:\
-rsa_pkcs1_sha1";
+use super::tls::CHROMIUM_QUIC_SIGALGS;
 
 pub fn chromium_quic(tls: &TlsConfig) -> QuicConfig {
     let trust_anchor_order = match tls.trust_anchor_order {
@@ -23,6 +14,7 @@ pub fn chromium_quic(tls: &TlsConfig) -> QuicConfig {
         stack: QuicStack::Chromium,
         quic_v2: false,
         reset_stream_at: false,
+        priority_update: false,
         tls: Some(TlsConfig {
             grease: false,
             grease_sigalgs: false,

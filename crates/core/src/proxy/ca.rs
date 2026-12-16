@@ -66,6 +66,7 @@ pub(crate) fn write_private_file(key_path: &Path, key_pem: &[u8]) -> Result<(), 
 pub struct CertAuthority {
     ca_key: PKey<Private>,
     ca_cert: X509,
+    leaf_key: PKey<Private>,
     storage_dir: PathBuf,
     leaf_cache: Mutex<GrowingLru<String, (X509, PKey<Private>)>>,
 }
@@ -126,9 +127,14 @@ impl CertAuthority {
             (cert, key)
         };
 
+        let leaf_key = new_leaf_key().map_err(|e| {
+            let message = format!("Leaf key generation failed: {e}");
+            Error::Proxy(message, crate::error::boxed(e))
+        })?;
         Ok(Self {
             ca_key,
             ca_cert,
+            leaf_key,
             storage_dir,
             leaf_cache: Mutex::new(GrowingLru::new(MAX_CACHED_HOSTS)),
         })
@@ -165,8 +171,7 @@ impl CertAuthority {
     }
 
     fn sign_leaf(&self, host: &str) -> Result<(X509, PKey<Private>), ErrorStack> {
-        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
-        let key = PKey::from_ec_key(EcKey::generate(&group)?)?;
+        let key = self.leaf_key.clone();
 
         let mut name = X509Name::builder()?;
         let has_common_name = host.len() <= MAX_COMMON_NAME_LEN;
@@ -207,6 +212,11 @@ impl CertAuthority {
         builder.sign(&self.ca_key, MessageDigest::sha256())?;
         Ok((builder.build(), key))
     }
+}
+
+fn new_leaf_key() -> Result<PKey<Private>, ErrorStack> {
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
+    PKey::from_ec_key(EcKey::generate(&group)?)
 }
 
 fn generate_ca() -> Result<(X509, PKey<Private>), ErrorStack> {

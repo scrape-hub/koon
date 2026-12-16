@@ -13,15 +13,16 @@ use crate::streaming::StreamingResponse;
 
 use super::RequestOptions;
 use super::alt_svc::{alt_origin, is_redirect, resolve_redirect};
-use super::body::{ExchangeError, MuxFailure, ResponseParts};
+use super::body::{BodyStream, Delivery, ExchangeError, MuxFailure, ResponseParts};
 use super::cf_header_dict::HeaderDict;
 use super::challenge;
 use super::connection::{AlpnMode, BoxedIo, is_idle_and_open, strip_brackets};
 use super::h1::SendContext as H1SendContext;
 use super::h3::{NewH3, SendContext};
 use super::headers::{self, HeaderInput, PageRequest, Protocol, header_value};
+use super::page_limits::PageLimits;
 use super::request_body::{Body, Length};
-use super::response::{HttpResponse, decompress_body, decompress_body_pooled};
+use super::response::{HttpResponse, decompress_body};
 
 const MAX_REDIRECT_BODY: usize = 64 * 1024;
 
@@ -183,7 +184,7 @@ struct Hop {
     frame: Option<std::sync::Arc<headers::Frame>>,
     early_hints: Option<std::sync::Arc<super::early_hints::Navigation>>,
     accept_language: Option<String>,
-    max_body: Option<u64>,
+    page: Option<PageLimits>,
 }
 
 #[derive(Clone)]
@@ -218,8 +219,14 @@ impl Hop {
             frame: None,
             early_hints: None,
             accept_language: None,
-            max_body: None,
+            page: None,
         }
+    }
+
+    fn with_page_request(mut self, page_request: PageRequest) -> Self {
+        self.mode = page_request.mode();
+        self.page_request = page_request;
+        self
     }
 
     fn replay(&self) -> Option<Self> {
@@ -242,7 +249,7 @@ impl Hop {
             frame: self.frame.clone(),
             early_hints: self.early_hints.clone(),
             accept_language: self.accept_language.clone(),
-            max_body: self.max_body,
+            page: self.page.clone(),
         })
     }
 
@@ -339,7 +346,7 @@ impl Hop {
             frame: None,
             early_hints: None,
             accept_language: None,
-            max_body: None,
+            page: None,
         };
         answered.follow(self.url.clone(), to_get, redirect.sent.clone(), family);
         for &name in ["referer", "origin"].iter().chain(REQUEST_BODY_HEADERS) {
@@ -362,10 +369,11 @@ impl Hop {
         for list in [&mut self.client_headers, &mut self.request_headers] {
             list.retain(|(name, _)| !name.eq_ignore_ascii_case("origin"));
         }
-        if family == headers::Family::Safari && mode == headers::Mode::Cors {
-            if let Some(origin) = origin {
-                self.request_headers.push(("Origin".to_string(), origin));
-            }
+        if family == headers::Family::Safari
+            && mode == headers::Mode::Cors
+            && let Some(origin) = origin
+        {
+            self.request_headers.push(("Origin".to_string(), origin));
         }
     }
 
@@ -457,10 +465,69 @@ enum Fresh {
     H1(BoxedIo, ConnInfo),
 }
 
+enum Lease {
+    Mux(PooledMux),
+    Idle(BoxedIo, ConnInfo, Option<tokio::sync::OwnedSemaphorePermit>),
+    New(Fresh, Option<tokio::sync::OwnedSemaphorePermit>),
+}
+
+#[derive(Clone, Copy)]
+enum Retry {
+    Never,
+    Next,
+    Open,
+    OverTcp { connection_failed: bool },
+    Another,
+}
+
+struct Failure {
+    error: ExchangeError,
+    retry: Retry,
+}
+
+enum Stage {
+    Mux,
+    Idle,
+    Gate,
+    New,
+}
+
+struct Acquire {
+    stage: Stage,
+    reuse_mux: bool,
+    gate: Option<OwnedMutexGuard<()>>,
+    route: (Option<u16>, bool),
+    retries: usize,
+    quic_failed: bool,
+}
+
+impl Default for Acquire {
+    fn default() -> Self {
+        Self {
+            stage: Stage::Mux,
+            reuse_mux: true,
+            gate: None,
+            route: (None, false),
+            retries: 0,
+            quic_failed: false,
+        }
+    }
+}
+
+impl Acquire {
+    fn replay(&mut self, retry: Retry) {
+        match retry {
+            Retry::Open => self.stage = Stage::Gate,
+            Retry::OverTcp { .. } => self.route = (None, false),
+            Retry::Never | Retry::Next | Retry::Another => {}
+        }
+    }
+}
+
 enum HopOutcome {
     Redirect(ResponseParts, Uri, Sent),
     Restart(ResponseParts, String),
-    Final(ResponseParts, Option<Vec<u8>>, Option<Redirect>),
+    Final(ResponseParts, Option<Redirect>),
 }
 
 impl super::Client {
@@ -470,7 +537,7 @@ impl super::Client {
         match options.timeout {
             Some(t) if t.is_zero() => super::NO_TIMEOUT,
             Some(t) => t.min(super::NO_TIMEOUT),
-            None => self.timeout,
+            None => self.config.timeout,
         }
     }
 
@@ -500,30 +567,12 @@ impl super::Client {
         method: Method,
         url: &str,
         body: Body,
-        mut options: RequestOptions,
+        options: RequestOptions,
         source: HeaderSource,
     ) -> Result<HttpResponse, Error> {
-        let started = Instant::now();
-        let posted = method == Method::POST;
-        let clears = matches!(source, HeaderSource::Profile)
-            && self.clears_challenges(&method, url, &options);
-        let headers = Self::own_headers(&mut options, clears);
-        let response = self
-            .fetch_with(
-                method,
-                url,
-                body,
-                &options,
-                headers,
-                source,
-                PageRequest::Caller,
-                None,
-            )
-            .await?;
-        if !clears {
-            return Ok(response);
-        }
-        self.clear_challenges(response, &options, started, posted)
+        self.begin_send(method, url, body, options, source, true)
+            .await?
+            .into_response(None)
             .await
     }
 
@@ -542,91 +591,25 @@ impl super::Client {
         body: Body,
         mut options: RequestOptions,
         page_request: PageRequest,
-        frame: Option<std::sync::Arc<headers::Frame>>,
+        (frame, limits): (Option<std::sync::Arc<headers::Frame>>, Option<PageLimits>),
     ) -> Result<(HttpResponse, std::time::Instant), Error> {
+        let mut limits = limits.unwrap_or(PageLimits {
+            max_body: u64::MAX,
+            space: None,
+            budget: None,
+        });
+        limits.max_body = limits
+            .budget
+            .as_ref()
+            .map_or(PAGE_MAX_BODY, |budget| PAGE_MAX_BODY.min(budget.left()))
+            .min(self.config.max_response_body);
         let headers = std::mem::take(&mut options.headers);
-        self.fetch_timed(
-            method,
-            url,
-            body,
-            &options,
-            headers,
-            HeaderSource::Profile,
-            page_request,
-            frame,
-            Some(PAGE_MAX_BODY.min(self.max_response_body)),
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn fetch_with(
-        &self,
-        method: Method,
-        url: &str,
-        body: Body,
-        options: &RequestOptions,
-        headers: Vec<(String, String)>,
-        source: HeaderSource,
-        page_request: PageRequest,
-        frame: Option<std::sync::Arc<headers::Frame>>,
-    ) -> Result<HttpResponse, Error> {
-        self.fetch_timed(
-            method,
-            url,
-            body,
-            options,
-            headers,
-            source,
-            page_request,
-            frame,
-            None,
-        )
-        .await
-        .map(|(response, _)| response)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn fetch_timed(
-        &self,
-        method: Method,
-        url: &str,
-        body: Body,
-        options: &RequestOptions,
-        headers: Vec<(String, String)>,
-        source: HeaderSource,
-        page_request: PageRequest,
-        frame: Option<std::sync::Arc<headers::Frame>>,
-        max_body: Option<u64>,
-    ) -> Result<(HttpResponse, std::time::Instant), Error> {
-        let mut hop = self.first_hop(method, url, body, options, headers, source, page_request)?;
+        let mut hop = self.first_hop_of(page_request, method, url, body, &options, headers)?;
         hop.frame = frame;
-        hop.max_body = max_body;
-        let (parts, final_url, raw, redirect) = self.run(hop, options, true).await?;
-        let head_at = parts.head_at;
-        let raw = raw.unwrap_or_default();
-        self.track_bytes(0, raw.len() as u64);
-        let bytes_received = parts.head_bytes + raw.len() as u64;
-        let encoding = header_value(&parts.headers, "content-encoding").map(str::to_string);
-        let max = max_body.unwrap_or(self.max_response_body);
-        let body = decompress_body_pooled(raw, encoding, max)
-            .await
-            .map_err(|e| e.in_phase(Phase::Body))?;
-        let response = HttpResponse {
-            status: parts.status,
-            headers: parts.headers,
-            body,
-            version: parts.version.to_string(),
-            url: final_url.to_string(),
-            bytes_sent: parts.bytes_sent,
-            bytes_received,
-            tls_resumed: parts.info.tls_resumed,
-            connection_reused: parts.connection_reused,
-            remote_address: parts.info.peer_addr,
-            request_headers: parts.request_headers,
-            redirect,
-        };
-        Ok((response, head_at))
+        hop.page = Some(limits.clone());
+        let response = self.stream(hop, &options, true).await?;
+        let head_at = response.head_at();
+        Ok((response.into_response(Some(&limits)).await?, head_at))
     }
 
     /// Send a request and return when the response head arrives; the body is read with
@@ -655,25 +638,29 @@ impl super::Client {
         method: Method,
         url: &str,
         body: Body,
+        options: RequestOptions,
+        source: HeaderSource,
+    ) -> Result<StreamingResponse, Error> {
+        self.begin_send(method, url, body, options, source, false)
+            .await
+    }
+
+    async fn begin_send(
+        &self,
+        method: Method,
+        url: &str,
+        body: Body,
         mut options: RequestOptions,
         source: HeaderSource,
+        buffered: bool,
     ) -> Result<StreamingResponse, Error> {
         let started = Instant::now();
         let posted = method == Method::POST;
         let clears = matches!(source, HeaderSource::Profile)
             && self.clears_challenges(&method, url, &options);
         let headers = Self::own_headers(&mut options, clears);
-        let response = self
-            .stream_with(
-                method,
-                url,
-                body,
-                &options,
-                headers,
-                source,
-                PageRequest::Caller,
-            )
-            .await?;
+        let hop = self.first_hop(method, url, body, &options, headers, source)?;
+        let response = self.stream(hop, &options, buffered).await?;
         if !clears {
             return Ok(response);
         }
@@ -681,18 +668,21 @@ impl super::Client {
             .await
     }
 
-    async fn clear_challenges<R: ChallengeRound>(
+    async fn clear_challenges(
         &self,
-        mut response: R,
+        mut response: StreamingResponse,
         options: &RequestOptions,
         started: Instant,
         mut posted: bool,
-    ) -> Result<R, Error> {
+    ) -> Result<StreamingResponse, Error> {
         for _ in 0..challenge::MAX_ROUNDS {
-            if response.redirected() || !challenge::may_be_challenge(response.headers()) {
+            let max_page = challenge::max_page(self.config.solve);
+            if response.redirect.is_some()
+                || !challenge::may_be_challenge(&response.headers, max_page)
+            {
                 break;
             }
-            let Some((page, wire)) = response.page(challenge::MAX_PAGE).await? else {
+            let Some(page) = response.page(max_page).await? else {
                 break;
             };
             let page_url = parse_url(&page.url)?;
@@ -711,67 +701,47 @@ impl super::Client {
                     }),
                 None => None,
             };
-            drop(page);
             let Some(next) = next else {
                 break;
             };
-            if posted && next.form.is_none() && next.kind == PageRequest::Reload {
+            if posted && next.form.is_none() && matches!(next.kind, PageRequest::Reload { .. }) {
                 break;
             }
             posted = next.form.is_some();
-            self.track_bytes(0, wire as u64);
+            response.leave_page();
             let (method, body, headers) = Self::next_request(options, &page_url, &next);
-            response = R::follow(
-                self,
+            let options = self.page_options(options, headers, started)?;
+            let hop = self.first_hop_of(
+                next.kind,
                 method,
                 &next.target.to_string(),
                 body,
-                &self.page_options(options, headers, started)?,
-                next.kind,
-            )
-            .await?;
+                &options,
+                options.headers.clone(),
+            )?;
+            response = self
+                .stream(hop, &options, response.deadline.is_some())
+                .await?;
         }
         Ok(response)
     }
 
-    fn page_of(response: &StreamingResponse, body: Vec<u8>, wire: usize) -> HttpResponse {
-        HttpResponse {
-            status: response.status,
-            headers: response.headers.clone(),
-            body,
-            version: response.version.clone(),
-            url: response.url.clone(),
-            bytes_sent: 0,
-            bytes_received: response.bytes_received() + wire as u64,
-            tls_resumed: response.tls_resumed,
-            connection_reused: response.connection_reused,
-            remote_address: response.remote_address.clone(),
-            request_headers: response.request_headers.clone(),
-            redirect: None,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn stream_with(
+    async fn stream(
         &self,
-        method: Method,
-        url: &str,
-        body: Body,
+        hop: Hop,
         options: &RequestOptions,
-        headers: Vec<(String, String)>,
-        source: HeaderSource,
-        page_request: PageRequest,
+        buffered: bool,
     ) -> Result<StreamingResponse, Error> {
-        let hop = self.first_hop(method, url, body, options, headers, source, page_request)?;
-        let (parts, final_url, _, redirect) = self.run(hop, options, false).await?;
+        let (parts, final_url, redirect, deadline) = self.run(hop, options).await?;
         let mut response = StreamingResponse::new(
             parts,
             final_url.to_string(),
             self.effective_timeout(options),
             self.total_bytes_received.clone(),
-            self.max_response_body,
+            self.config.max_response_body,
         );
         response.redirect = redirect;
+        response.deadline = buffered.then_some(deadline);
         Ok(response)
     }
 
@@ -779,7 +749,6 @@ impl super::Client {
         request_proxy.or_else(|| self.select_proxy())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn first_hop(
         &self,
         method: Method,
@@ -788,18 +757,37 @@ impl super::Client {
         options: &RequestOptions,
         headers: Vec<(String, String)>,
         source: HeaderSource,
-        page_request: PageRequest,
     ) -> Result<Hop, Error> {
-        let url = parse_url(url)?;
+        let hop = Hop::new(method, parse_url(url)?, body, source);
+        self.begin(hop, options, headers)
+    }
+
+    fn first_hop_of(
+        &self,
+        page_request: PageRequest,
+        method: Method,
+        url: &str,
+        body: Body,
+        options: &RequestOptions,
+        headers: Vec<(String, String)>,
+    ) -> Result<Hop, Error> {
+        let hop = Hop::new(method, parse_url(url)?, body, HeaderSource::Profile)
+            .with_page_request(page_request);
+        self.begin(hop, options, headers)
+    }
+
+    fn begin(
+        &self,
+        mut hop: Hop,
+        options: &RequestOptions,
+        headers: Vec<(String, String)>,
+    ) -> Result<Hop, Error> {
         validate_headers(&headers)?;
-        let mut hop = Hop {
-            client_headers: self.custom_headers.clone(),
-            request_headers: headers,
-            page_request,
-            early_hints: (self.early_hints && super::early_hints::acts(&self.profile).is_some())
-                .then(std::sync::Arc::default),
-            ..Hop::new(method, url, body, source)
-        };
+        hop.client_headers = self.config.custom_headers.clone();
+        hop.request_headers = headers;
+        hop.early_hints = (self.config.early_hints
+            && super::early_hints::acts(&self.profile).is_some())
+        .then(std::sync::Arc::default);
         if let Some(redirect) = options
             .redirect
             .as_ref()
@@ -814,23 +802,21 @@ impl super::Client {
         &self,
         mut hop: Hop,
         options: &RequestOptions,
-        collect: bool,
-    ) -> Result<(ResponseParts, Uri, Option<Vec<u8>>, Option<Redirect>), Error> {
+    ) -> Result<(ResponseParts, Uri, Option<Redirect>, Instant), Error> {
         let proxy_override = options
             .proxy
             .as_deref()
             .map(ProxyConfig::parse)
             .transpose()?;
         let timeout = self.effective_timeout(options);
-        let max_redirects = options.max_redirects.unwrap_or(self.max_redirects);
-        let first = (headers::Family::of(&self.profile) == headers::Family::Chromium
+        let max_redirects = options.max_redirects.unwrap_or(self.config.max_redirects);
+        let restartable = headers::Family::of(&self.profile) == headers::Family::Chromium
             && matches!(hop.source, HeaderSource::Profile)
-            && hop.frame.is_none())
-        .then(|| hop.replay())
-        .flatten();
+            && hop.frame.is_none();
+        let mut first: Option<Hop> = None;
         let mut proxy = self.pick_proxy(proxy_override.as_ref());
         let mut deadline = Instant::now() + timeout;
-        let mut retries_left = self.max_retries;
+        let mut retries_left = self.config.max_retries;
         let mut redirects: u32 = 0;
         let mut restarted = std::collections::HashSet::new();
 
@@ -842,9 +828,7 @@ impl super::Client {
                     hop.accept_language = accept_language;
                     tokio::time::timeout_at(
                         deadline,
-                        Box::pin(
-                            self.attempt_hop(&hop, options, proxy, collect, &restarted, &progress),
-                        ),
+                        Box::pin(self.attempt_hop(&hop, options, proxy, &restarted, &progress)),
                     )
                     .await
                     .unwrap_or_else(|_| {
@@ -860,8 +844,8 @@ impl super::Client {
             };
 
             match attempt {
-                Ok(HopOutcome::Final(parts, body, redirect)) => {
-                    return Ok((parts, hop.url, body, redirect));
+                Ok(HopOutcome::Final(parts, redirect)) => {
+                    return Ok((parts, hop.url, redirect, deadline));
                 }
                 Ok(HopOutcome::Restart(parts, origin)) => {
                     restarted.insert(origin);
@@ -877,6 +861,9 @@ impl super::Client {
                     }
                     let status = parts.status;
                     let _ = tokio::time::timeout_at(deadline, self.discard_body(parts)).await;
+                    if restartable && redirects == 1 {
+                        first = hop.replay();
+                    }
                     hop.redirect(status, next, sent, headers::Family::of(&self.profile))?;
                 }
                 Err(e) => {
@@ -899,7 +886,7 @@ impl super::Client {
         proxy: Option<&ProxyConfig>,
         deadline: Instant,
     ) -> Result<Option<String>, Error> {
-        if matches!(hop.source, HeaderSource::Raw(_)) {
+        if matches!(hop.source, HeaderSource::Raw(_)) || self.session.geoip.is_none() {
             return Ok(None);
         }
         let geo = tokio::time::timeout_at(deadline, Box::pin(self.geo(proxy)))
@@ -944,13 +931,14 @@ impl super::Client {
             .exchange(&outgoing, proxy)
             .await
             .map_err(ExchangeError::into_error)?;
-        self.track_bytes(parts.bytes_sent, parts.head_bytes);
         if parts.status != 200 {
             return Err(Error::Protocol(format!("HTTP {}", parts.status), None));
         }
         let encoding = header_value(&parts.headers, "content-encoding").map(str::to_string);
-        let raw = parts.body.collect(None, GEO_ANSWER_LIMIT).await?;
-        self.track_bytes(0, raw.len() as u64);
+        let raw = self
+            .delivery(&mut parts)
+            .collect(None, GEO_ANSWER_LIMIT, None)
+            .await?;
         let body = decompress_body(raw, encoding.as_deref(), GEO_ANSWER_LIMIT)?;
         Ok(serde_json::from_slice(&body)?)
     }
@@ -960,7 +948,6 @@ impl super::Client {
         hop: &Hop,
         options: &RequestOptions,
         proxy: Option<&ProxyConfig>,
-        collect: bool,
         restarted: &std::collections::HashSet<String>,
         progress: &Progress,
     ) -> Result<HopOutcome, ExchangeError> {
@@ -981,11 +968,11 @@ impl super::Client {
             hop.frame.clone(),
         )
         .with_page_request(hop.page_request);
-        let credentials = hop.frame.as_ref().is_none_or(|f| f.sends_cookies(&hop.url))
-            && !headers::is_cors_preflight(&hop.method, client, request);
-        let cookie_context = self.cookie_jar.is_some().then(|| {
+        let credentials =
+            hop.frame.as_ref().is_none_or(|f| f.sends_cookies(&hop.url)) && !context.preflight;
+        let cookie_context = self.session.cookie_jar.is_some().then(|| {
             headers::cookie_context(
-                headers::cookie_rules(&self.profile),
+                self.traits.cookie_rules,
                 &context,
                 &hop.method,
                 &hop.url,
@@ -993,6 +980,7 @@ impl super::Client {
             )
         });
         let cookie = self
+            .session
             .cookie_jar
             .as_ref()
             .zip(cookie_context.as_ref())
@@ -1028,7 +1016,7 @@ impl super::Client {
             });
 
         let safari_dict = std::sync::Mutex::new(None);
-        let mut parts = self
+        let parts = self
             .exchange(
                 &Outgoing {
                     hop,
@@ -1043,7 +1031,6 @@ impl super::Client {
             )
             .await?;
         progress.received.store(true, Ordering::Relaxed);
-        self.track_bytes(parts.bytes_sent, parts.head_bytes);
         if let Some(early_hints) = hop.early_hints.as_ref().filter(|_| navigation) {
             let mime = header_value(&parts.headers, "content-type")
                 .and_then(|value| value.split(';').next())
@@ -1052,7 +1039,9 @@ impl super::Client {
                 early_hints.cancel();
             }
         }
-        if let (Some(jar), Some(context), true) = (&self.cookie_jar, &cookie_context, credentials) {
+        if let (Some(jar), Some(context), true) =
+            (&self.session.cookie_jar, &cookie_context, credentials)
+        {
             crate::util::lock_recover(jar).store_from_response_in(
                 &hop.url,
                 &parts.headers,
@@ -1062,16 +1051,17 @@ impl super::Client {
         self.fire_on_response(options, parts.status, &hop.url, &parts.headers)
             .map_err(ExchangeError::Invalid)?;
 
-        if navigation {
-            if let Some(origin) = self
+        if navigation
+            && let Some(origin) = self
                 .learn_client_hints(&hop.url, &parts, restarted)
                 .filter(|_| hop.body.replayable())
-            {
-                return Ok(HopOutcome::Restart(parts, origin));
-            }
+        {
+            return Ok(HopOutcome::Restart(parts, origin));
         }
 
-        let follow = options.follow_redirects.unwrap_or(self.follow_redirects);
+        let follow = options
+            .follow_redirects
+            .unwrap_or(self.config.follow_redirects);
         let location =
             header_value(&parts.headers, "location").filter(|_| is_redirect(parts.status));
         let mut redirect = None;
@@ -1085,7 +1075,7 @@ impl super::Client {
             if let Some(next) = next {
                 let sent = Sent {
                     mode: context.mode(),
-                    origin: context.origin(client, request),
+                    origin: context.origin(),
                     safari_dict: crate::util::lock_recover(&safari_dict).take(),
                 };
                 if follow
@@ -1098,30 +1088,23 @@ impl super::Client {
                 redirect = hop.answered(next, sent);
             }
         }
-        let body = if collect {
-            let size_hint = parts.content_length();
-            Some(
-                parts
-                    .body
-                    .collect(size_hint, hop.max_body.unwrap_or(self.max_response_body))
-                    .await
-                    .map_err(ExchangeError::Received)?,
-            )
-        } else {
-            None
-        };
-        Ok(HopOutcome::Final(parts, body, redirect))
+        Ok(HopOutcome::Final(parts, redirect))
     }
 
     async fn discard_body(&self, mut parts: ResponseParts) {
-        let mut read = 0usize;
-        while let Ok(Some(chunk)) = parts.body.next().await {
-            read += chunk.len();
-            self.track_bytes(0, chunk.len() as u64);
-            if read > MAX_REDIRECT_BODY {
+        let mut body = self.delivery(&mut parts);
+        while body.next().await.is_ok_and(|chunk| chunk.is_some()) {
+            if body.delivered() > MAX_REDIRECT_BODY as u64 {
                 return;
             }
         }
+    }
+
+    fn delivery(&self, parts: &mut ResponseParts) -> Delivery {
+        Delivery::new(
+            std::mem::replace(&mut parts.body, BodyStream::Empty),
+            self.total_bytes_received.clone(),
+        )
     }
 
     async fn exchange(
@@ -1136,9 +1119,11 @@ impl super::Client {
         );
         let key = pool_key(url, proxy, partition)?;
         let parts = self.exchange_on(out, proxy, &key).await?;
+        self.track_bytes(parts.bytes_sent, parts.head_bytes);
         if key.secure && (proxy.is_none() && self.follows_alt_svc() || self.socks_h3(proxy)) {
             let origin = alt_origin(&key.host, proxy);
-            self.record_alt_svc(&origin, key.port, &parts.headers);
+            self.session
+                .record_alt_svc(&origin, key.port, &parts.headers);
             if self.quic_stack() == Some(QuicStack::Neqo)
                 && parts.version != "h3"
                 && header_value(&parts.headers, "alt-svc").is_some()
@@ -1156,96 +1141,195 @@ impl super::Client {
         proxy: Option<&ProxyConfig>,
         key: &PoolKey,
     ) -> Result<ResponseParts, ExchangeError> {
-        let url = &out.hop.url;
-        if let Some(pooled) = self.pool.get_mux(key) {
-            if let Some(parts) = self.send_pooled(out, proxy, key, pooled).await? {
-                return Ok(parts);
-            }
-        }
+        let mut order = Acquire::default();
         loop {
-            let slot = self.h1_slot(key).await;
-            let Some((mut conn, info)) = self.pool.take_h1(key) else {
-                break;
-            };
-            if !is_idle_and_open(&mut conn) {
-                continue;
-            }
-            let proxy_headers = if info.absolute_form {
-                proxy.map(|p| self.proxy_request_headers(p))
-            } else {
-                None
-            };
-            let headers =
-                self.request_headers(out, Protocol::Http1, proxy_headers.as_deref(), &info);
-            let target = request_target(url, info.absolute_form);
-            match self
-                .send_h1(
-                    conn,
-                    H1SendContext {
-                        info,
-                        reused: true,
-                        pool_key: key.clone(),
-                        method: &out.hop.method,
-                        target: &target,
-                        headers,
-                        slot,
-                    },
-                    &out.hop.body,
-                )
-                .await
-            {
-                Ok(parts) => return Ok(parts),
-                Err(e @ ExchangeError::NotSent(_)) => {
-                    out.progress.sending.store(false, Ordering::Relaxed);
-                    Self::retry_decision(e, out.hop)?;
-                }
-                Err(e) => {
-                    Self::retry_decision(e, out.hop)?;
-                    break;
-                }
-            }
-        }
-
-        let mut reuse = true;
-        loop {
-            #[allow(clippy::significant_drop_tightening)]
-            let gate = self.pool.connect_gate(key, self.may_multiplex(key)).await;
-            if gate.is_some() && reuse {
-                if let Some(pooled) = self.pool.get_mux(key) {
-                    drop(gate);
-                    reuse = false;
-                    match self.send_pooled(out, proxy, key, pooled).await? {
-                        Some(parts) => return Ok(parts),
-                        None => continue,
+            let lease = self.acquire(&mut order, key, proxy).await?;
+            let Failure { error, retry } =
+                match Box::pin(self.send_on(lease, out, proxy, key)).await {
+                    Ok(parts) => {
+                        if order.quic_failed {
+                            let origin = alt_origin(&key.host, proxy);
+                            self.session.mark_alt_svc_broken(&origin, key.port);
+                        }
+                        return Ok(parts);
+                    }
+                    Err(failure) => failure,
+                };
+            match retry {
+                Retry::Never => return Err(error),
+                Retry::Another if order.retries >= MAX_UNPROCESSED_RETRIES => return Err(error),
+                Retry::Another => order.retries += 1,
+                Retry::OverTcp { connection_failed } => {
+                    if connection_failed {
+                        let origin = alt_origin(&key.host, proxy);
+                        self.session.mark_alt_svc_broken(&origin, key.port);
+                    } else {
+                        order.quic_failed = true;
                     }
                 }
+                Retry::Next | Retry::Open => {}
             }
-            return self.exchange_on_new_connection(out, proxy, key, gate).await;
+            if matches!(error, ExchangeError::NotSent(_)) && !matches!(retry, Retry::OverTcp { .. })
+            {
+                out.progress.sending.store(false, Ordering::Relaxed);
+            }
+            Self::retry_decision(error, out.hop)?;
+            order.replay(retry);
         }
     }
 
-    async fn send_pooled(
+    async fn acquire(
         &self,
+        order: &mut Acquire,
+        key: &PoolKey,
+        proxy: Option<&ProxyConfig>,
+    ) -> Result<Lease, ExchangeError> {
+        loop {
+            match order.stage {
+                Stage::Mux => {
+                    order.stage = Stage::Idle;
+                    if let Some(pooled) = self.pool.get_mux(key) {
+                        return Ok(Lease::Mux(pooled));
+                    }
+                }
+                Stage::Idle => {
+                    let slot = self.h1_slot(key).await;
+                    let Some((mut conn, info)) = self.pool.take_h1(key) else {
+                        order.stage = Stage::Gate;
+                        continue;
+                    };
+                    if is_idle_and_open(&mut conn) {
+                        return Ok(Lease::Idle(conn, info, slot));
+                    }
+                }
+                Stage::Gate => {
+                    let gate = self.pool.connect_gate(key, self.may_multiplex(key)).await;
+                    if gate.is_some()
+                        && order.reuse_mux
+                        && let Some(pooled) = self.pool.get_mux(key)
+                    {
+                        order.reuse_mux = false;
+                        return Ok(Lease::Mux(pooled));
+                    }
+                    order.gate = gate;
+                    order.route = self.h3_route(key, proxy).await;
+                    order.stage = Stage::New;
+                }
+                Stage::New => {
+                    let (h3_port, direct_quic) = order.route;
+                    let slot = if direct_quic {
+                        None
+                    } else {
+                        self.h1_slot(key).await
+                    };
+                    let fresh = self
+                        .connect_fresh(key, h3_port, direct_quic, proxy)
+                        .await
+                        .map_err(ExchangeError::NotSent)?;
+                    drop(order.gate.take());
+                    let slot = if matches!(fresh, Fresh::Mux(..)) {
+                        None
+                    } else if slot.is_none() && direct_quic {
+                        self.h1_slot(key).await
+                    } else {
+                        slot
+                    };
+                    return Ok(Lease::New(fresh, slot));
+                }
+            }
+        }
+    }
+
+    async fn send_on(
+        &self,
+        lease: Lease,
         out: &Outgoing<'_>,
         proxy: Option<&ProxyConfig>,
         key: &PoolKey,
-        pooled: PooledMux,
-    ) -> Result<Option<ResponseParts>, ExchangeError> {
-        if matches!(pooled.mux, Mux::H2(_)) && self.quic_stack() == Some(QuicStack::Chromium) {
-            self.upgrade_to_h3(key, proxy);
-        }
-        match Box::pin(self.send_mux(pooled.mux, pooled.info, true, out)).await {
-            Ok(parts) => Ok(Some(parts)),
-            Err(failure) => {
-                if failure.connection_failed {
-                    self.pool.remove_mux(key, pooled.id);
+    ) -> Result<ResponseParts, Failure> {
+        let proxied = proxy.is_some();
+        let not_sent = |error: &ExchangeError| matches!(error, ExchangeError::NotSent(_));
+        match lease {
+            Lease::Mux(pooled) => {
+                if matches!(pooled.mux, Mux::H2(_))
+                    && self.quic_stack() == Some(QuicStack::Chromium)
+                {
+                    self.upgrade_to_h3(key, proxy);
                 }
-                if matches!(failure.error, ExchangeError::NotSent(_)) {
-                    out.progress.sending.store(false, Ordering::Relaxed);
-                }
-                Self::retry_decision(failure.error, out.hop)?;
-                Ok(None)
+                let PooledMux { mux, info, id } = pooled;
+                Box::pin(self.send_mux(mux, info, true, out, proxied))
+                    .await
+                    .map_err(|failure| {
+                        if failure.connection_failed {
+                            self.pool.remove_mux(key, id);
+                        }
+                        Failure {
+                            error: failure.error,
+                            retry: Retry::Next,
+                        }
+                    })
             }
+            Lease::Idle(io, info, slot) => self
+                .send_on_h1(out, proxy, key, (io, info), true, slot)
+                .await
+                .map_err(|error| Failure {
+                    retry: if not_sent(&error) {
+                        Retry::Next
+                    } else {
+                        Retry::Open
+                    },
+                    error,
+                }),
+            Lease::New(Fresh::Mux(mux, info, id), _) => {
+                let is_h3 = matches!(mux, Mux::H3(_));
+                Box::pin(self.send_mux(mux, info, false, out, proxied))
+                    .await
+                    .map_err(|failure| {
+                        if failure.connection_failed
+                            && let Some(id) = id
+                        {
+                            self.pool.remove_mux(key, id);
+                        }
+                        let retry = if is_h3 {
+                            Retry::OverTcp {
+                                connection_failed: failure.connection_failed,
+                            }
+                        } else if not_sent(&failure.error) {
+                            Retry::Another
+                        } else {
+                            Retry::Never
+                        };
+                        Failure {
+                            error: failure.error,
+                            retry,
+                        }
+                    })
+            }
+            Lease::New(Fresh::H1(io, info), slot) => self
+                .send_on_h1(out, proxy, key, (io, info), false, slot)
+                .await
+                .map_err(|error| Failure {
+                    retry: if not_sent(&error) {
+                        Retry::Another
+                    } else {
+                        Retry::Never
+                    },
+                    error,
+                }),
+        }
+    }
+
+    fn check_local_network(hop: &Hop, info: &ConnInfo, proxied: bool) -> Result<(), ExchangeError> {
+        let Some(page) = &hop.page else {
+            return Ok(());
+        };
+        let peer = info
+            .peer_addr
+            .as_deref()
+            .and_then(|address| address.parse().ok());
+        match page.refuses(&hop.url, peer, proxied) {
+            Some(error) => Err(ExchangeError::Invalid(error)),
+            None => Ok(()),
         }
     }
 
@@ -1255,8 +1339,13 @@ impl super::Client {
         info: ConnInfo,
         reused: bool,
         out: &Outgoing<'_>,
+        proxied: bool,
     ) -> Result<ResponseParts, MuxFailure> {
         let hop = out.hop;
+        Self::check_local_network(hop, &info, proxied).map_err(|error| MuxFailure {
+            error,
+            connection_failed: false,
+        })?;
         match mux {
             Mux::H2(conn) => {
                 let headers = self.request_headers(out, Protocol::Http2, None, &info);
@@ -1336,106 +1425,38 @@ impl super::Client {
         }
     }
 
-    async fn exchange_on_new_connection(
+    async fn send_on_h1(
         &self,
         out: &Outgoing<'_>,
         proxy: Option<&ProxyConfig>,
         key: &PoolKey,
-        gate: Option<OwnedMutexGuard<()>>,
+        (io, info): (BoxedIo, ConnInfo),
+        reused: bool,
+        slot: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<ResponseParts, ExchangeError> {
         let hop = out.hop;
-        let (mut h3_port, mut direct_quic) = self.h3_route(key, proxy).await;
-        let origin = alt_origin(&key.host, proxy).into_owned();
-        let mut gate = gate;
-        let mut retries = 0;
-        let mut quic_failed = false;
-
-        let parts = loop {
-            let slot = if direct_quic {
-                None
-            } else {
-                self.h1_slot(key).await
-            };
-            let fresh = self
-                .connect_fresh(key, h3_port, direct_quic, proxy)
-                .await
-                .map_err(ExchangeError::NotSent)?;
-            drop(gate.take());
-
-            let error = match fresh {
-                Fresh::Mux(mux, info, id) => {
-                    drop(slot);
-                    let is_h3 = matches!(mux, Mux::H3(_));
-                    match Box::pin(self.send_mux(mux, info, false, out)).await {
-                        Ok(parts) => break parts,
-                        Err(failure) => {
-                            if failure.connection_failed {
-                                if let Some(id) = id {
-                                    self.pool.remove_mux(key, id);
-                                }
-                            }
-                            if is_h3 {
-                                if failure.connection_failed {
-                                    self.mark_alt_svc_broken(&origin, key.port);
-                                } else {
-                                    quic_failed = true;
-                                }
-                                Self::retry_decision(failure.error, hop)?;
-                                h3_port = None;
-                                direct_quic = false;
-                                continue;
-                            }
-                            failure.error
-                        }
-                    }
-                }
-                Fresh::H1(io, info) => {
-                    let slot = match slot {
-                        None if direct_quic => self.h1_slot(key).await,
-                        slot => slot,
-                    };
-                    let proxy_headers = if info.absolute_form {
-                        proxy.map(|p| self.proxy_request_headers(p))
-                    } else {
-                        None
-                    };
-                    let headers =
-                        self.request_headers(out, Protocol::Http1, proxy_headers.as_deref(), &info);
-                    let target = request_target(&hop.url, info.absolute_form);
-                    match self
-                        .send_h1(
-                            io,
-                            H1SendContext {
-                                info,
-                                reused: false,
-                                pool_key: key.clone(),
-                                method: &hop.method,
-                                target: &target,
-                                headers,
-                                slot,
-                            },
-                            &hop.body,
-                        )
-                        .await
-                    {
-                        Ok(parts) => break parts,
-                        Err(e) => e,
-                    }
-                }
-            };
-            if matches!(error, ExchangeError::NotSent(_)) && retries < MAX_UNPROCESSED_RETRIES {
-                out.progress.sending.store(false, Ordering::Relaxed);
-                retries += 1;
-                Self::retry_decision(error, hop)?;
-                continue;
-            }
-            return Err(error);
+        let proxy_headers = if info.absolute_form {
+            proxy.map(|p| self.proxy_request_headers(p))
+        } else {
+            None
         };
-
-        if quic_failed {
-            self.mark_alt_svc_broken(&origin, key.port);
-        }
-        Ok(parts)
+        Self::check_local_network(hop, &info, proxy.is_some())?;
+        let headers = self.request_headers(out, Protocol::Http1, proxy_headers.as_deref(), &info);
+        let target = request_target(&hop.url, info.absolute_form);
+        self.send_h1(
+            io,
+            H1SendContext {
+                info,
+                reused,
+                pool_key: key.clone(),
+                method: &hop.method,
+                target: &target,
+                headers,
+                slot,
+            },
+            &hop.body,
+        )
+        .await
     }
 
     async fn h3_route(&self, key: &PoolKey, proxy: Option<&ProxyConfig>) -> (Option<u16>, bool) {
@@ -1450,7 +1471,7 @@ impl super::Client {
         if h3_port.is_none()
             && direct_secure
             && self.follows_https_rr()
-            && !self.h3_broken(&key.host, key.port)
+            && !self.session.h3_broken(&key.host, key.port)
         {
             let started = tokio::time::Instant::now();
             let addresses = self.prefetch_addresses(&key.host, key.port);
@@ -1484,7 +1505,7 @@ impl super::Client {
         partition: super::partition::Partition,
         proxy: Option<&ProxyConfig>,
     ) {
-        let timeout = self.timeout.min(super::NO_TIMEOUT);
+        let timeout = self.config.timeout.min(super::NO_TIMEOUT);
         let _ = tokio::time::timeout(timeout, self.open_preconnection(url, partition, proxy)).await;
     }
 
@@ -1502,7 +1523,7 @@ impl super::Client {
             return;
         }
         if let Some((conn, info)) = self.pool.take_h1(&key) {
-            self.pool.put_h1(key, conn, info);
+            self.pool.put_h1(&key, conn, info);
             return;
         }
         let (h3_port, direct_quic) = self.h3_route(&key, proxy).await;
@@ -1513,7 +1534,7 @@ impl super::Client {
         };
         let fresh = self.connect_fresh(&key, h3_port, direct_quic, proxy).await;
         if let Ok(Fresh::H1(io, info)) = fresh {
-            self.pool.put_h1(key, io, info);
+            self.pool.put_h1(&key, io, info);
         }
         drop(slot);
     }
@@ -1532,14 +1553,12 @@ impl super::Client {
             options,
             Vec::new(),
             HeaderSource::Preload(headers),
-            PageRequest::Caller,
         )?;
         hop.frame = Some(frame);
-        let (mut parts, _, _, _) = self.run(hop, options, false).await?;
+        let (mut parts, _, _, _) = self.run(hop, options).await?;
+        let mut body = self.delivery(&mut parts);
         let drain = async {
-            while let Some(chunk) = parts.body.next().await? {
-                self.track_bytes(0, chunk.len() as u64);
-            }
+            while body.next().await?.is_some() {}
             Ok::<_, Error>(())
         };
         tokio::time::timeout(self.effective_timeout(options), drain)
@@ -1573,9 +1592,7 @@ impl super::Client {
             };
             if tls.ssl().selected_alpn_protocol() == Some(b"h2") {
                 let conn = self.h2_handshake(tls).await?;
-                let id = self
-                    .pool
-                    .put_mux(key.clone(), Mux::H2(conn.clone()), info.clone());
+                let id = self.pool.put_mux(key, Mux::H2(conn.clone()), info.clone());
                 return Ok(Fresh::Mux(Mux::H2(conn), info, id));
             }
             self.pool.set_multiplexed(key, false);
@@ -1661,6 +1678,7 @@ impl super::Client {
             HeaderSource::Profile => {
                 let (mut headers, safari_dict) = headers::build(&HeaderInput {
                     profile: &self.profile,
+                    traits: &self.traits,
                     protocol,
                     method: &hop.method,
                     uri: &hop.url,
@@ -1674,8 +1692,10 @@ impl super::Client {
                     cookie: out.cookie,
                     proxy_headers,
                     alt_used: info.alt_used.as_deref(),
-                    client_hints: Some(&self.client_hints),
-                    accept_ch_frame: info.accept_ch_for(&super::client_hints::origin_of(&hop.url)),
+                    client_hints: Some(&self.session.client_hints),
+                    accept_ch_frame: info.accept_ch.as_ref().and_then(|_| {
+                        info.accept_ch_for(&super::client_hints::origin_of(&hop.url))
+                    }),
                     restarted: out.restarted,
                     context: Some(out.context),
                     safari_dict: hop.safari_dict.as_ref(),
@@ -1709,119 +1729,4 @@ impl super::Client {
 
 fn connected(joined: Result<Result<NewH3, Error>, tokio::task::JoinError>) -> Option<NewH3> {
     joined.ok()?.ok()
-}
-
-enum Page<'a> {
-    Borrowed(&'a HttpResponse),
-    Owned(HttpResponse),
-}
-
-impl std::ops::Deref for Page<'_> {
-    type Target = HttpResponse;
-
-    fn deref(&self) -> &HttpResponse {
-        match self {
-            Page::Borrowed(page) => page,
-            Page::Owned(page) => page,
-        }
-    }
-}
-
-trait ChallengeRound: Sized {
-    fn headers(&self) -> &[(String, String)];
-
-    fn redirected(&self) -> bool;
-
-    async fn page(&mut self, max: usize) -> Result<Option<(Page<'_>, usize)>, Error>;
-
-    async fn follow(
-        client: &super::Client,
-        method: Method,
-        url: &str,
-        body: Body,
-        options: &RequestOptions,
-        kind: PageRequest,
-    ) -> Result<Self, Error>;
-}
-
-impl ChallengeRound for HttpResponse {
-    fn headers(&self) -> &[(String, String)] {
-        &self.headers
-    }
-
-    fn redirected(&self) -> bool {
-        self.redirect.is_some()
-    }
-
-    async fn page(&mut self, max: usize) -> Result<Option<(Page<'_>, usize)>, Error> {
-        Ok((self.body.len() <= max).then_some((Page::Borrowed(&*self), 0)))
-    }
-
-    async fn follow(
-        client: &super::Client,
-        method: Method,
-        url: &str,
-        body: Body,
-        options: &RequestOptions,
-        kind: PageRequest,
-    ) -> Result<Self, Error> {
-        client
-            .fetch_with(
-                method,
-                url,
-                body,
-                options,
-                options.headers.clone(),
-                HeaderSource::Profile,
-                kind,
-                None,
-            )
-            .await
-    }
-}
-
-impl ChallengeRound for StreamingResponse {
-    fn headers(&self) -> &[(String, String)] {
-        &self.headers
-    }
-
-    fn redirected(&self) -> bool {
-        self.redirect.is_some()
-    }
-
-    async fn page(&mut self, max: usize) -> Result<Option<(Page<'_>, usize)>, Error> {
-        let Some(raw) = self.peek_body(max).await? else {
-            return Ok(None);
-        };
-        let wire = raw.len();
-        let encoding = header_value(&self.headers, "content-encoding");
-        let Ok(body) = decompress_body(raw, encoding, max as u64) else {
-            return Ok(None);
-        };
-        Ok(Some((
-            Page::Owned(super::Client::page_of(self, body, wire)),
-            wire,
-        )))
-    }
-
-    async fn follow(
-        client: &super::Client,
-        method: Method,
-        url: &str,
-        body: Body,
-        options: &RequestOptions,
-        kind: PageRequest,
-    ) -> Result<Self, Error> {
-        client
-            .stream_with(
-                method,
-                url,
-                body,
-                options,
-                options.headers.clone(),
-                HeaderSource::Profile,
-                kind,
-            )
-            .await
-    }
 }

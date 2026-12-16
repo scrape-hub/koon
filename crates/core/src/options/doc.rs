@@ -60,6 +60,9 @@ fn reference(inner: &str, target: Target) -> String {
             Target::Node | Target::Cli => code(error, target),
         };
     }
+    if let Some(name) = solver_reference(inner, target) {
+        return code(&name, target);
+    }
     match inner {
         "true" => return code(target.bool_literal(true), target),
         "false" => return code(target.bool_literal(false), target),
@@ -70,4 +73,8 @@ fn reference(inner: &str, target: Target) -> String {
         .find(|spec| spec.name == inner)
         .unwrap_or_else(|| panic!("option docs refer to an unknown option {{{inner}}}"));
     code(&spec.key(target), target)
+}
+
+fn solver_reference(_: &str, _: Target) -> Option<String> {
+    None
 }

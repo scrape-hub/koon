@@ -38,7 +38,7 @@ impl super::Client {
             slot,
         } = ctx;
         let resend_unanswered = reused
-            && (self.resend_posts
+            && (self.config.resend_posts
                 || super::execute::is_idempotent(method)
                 || super::execute::has_idempotency_key(&headers));
         let bytes_sent = if body.is_stream() {
@@ -82,7 +82,7 @@ impl super::Client {
             if let Some(ret) = reuse {
                 let (conn, rest) = reader.into_parts();
                 if rest.is_empty() {
-                    ret.pool.put_h1(ret.key, conn, ret.info);
+                    ret.pool.put_h1(&ret.key, conn, ret.info);
                 }
             }
             BodyStream::Empty

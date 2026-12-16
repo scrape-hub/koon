@@ -1,10 +1,10 @@
 use crate::Error;
 
 use super::chrome::{
-    ChromiumHeaders, chrome_http2, chromium_headers, chromium_quic, chromium_tls,
-    chromium_ua_client_hints, set_header,
+    BrandVersion, Brands, ChromiumRelease, ChromiumVariant, HintOverrides, chrome_device,
+    chrome_language, chromium_profile,
 };
-use super::{BrowserProfile, HeaderFamily, LanguageSource, Os, UiTable, table_version};
+use super::{BrowserProfile, Os, table_version};
 
 /// Brave browser profile factory.
 ///
@@ -57,49 +57,39 @@ impl Brave {
     }
 }
 
+const BRAVE: ChromiumVariant = ChromiumVariant {
+    brand: "Brave",
+    brands: Brands::Grease,
+    brand_version: BrandVersion::Major,
+    ua_infix: None,
+    ua_suffix: None,
+    ua_suffix_android: None,
+    jxl: true,
+    signed_exchange: false,
+    zstd: true,
+    accept_language: "en-US,en",
+    sec_gpc: true,
+    language: chrome_language,
+    farble_accept_language: true,
+    quic: true,
+    field_trials: false,
+    device: chrome_device,
+    hints: HintOverrides {
+        model: Some(""),
+        sent_hints: Some(BRAVE_SENT_HINTS),
+        ..HintOverrides::NONE
+    },
+    http2_without_push: false,
+};
+
 fn brave_profile(major: u32, os: Os) -> BrowserProfile {
-    let tls = chromium_tls(major, None);
-    let mut headers = chromium_headers(ChromiumHeaders {
-        os,
-        chromium_major: major,
-        brand: "Brave",
-        brand_major: major,
-        ua_product: "",
-    });
-    if let Some(accept) = headers.iter().find(|(k, _)| k == "accept") {
-        let accept = accept
-            .1
-            .replace(",application/signed-exchange;v=b3;q=0.7", "");
-        set_header(&mut headers, "accept", accept);
-    }
-    set_header(&mut headers, "accept-language", "en-US,en");
-    let accept = headers
-        .iter()
-        .position(|(k, _)| k == "accept")
-        .expect("Chromium headers have an Accept");
-    headers.insert(accept + 1, ("sec-gpc".into(), "1".into()));
     let reduced = format!("{major}.0.0.0");
-    let mut hints = chromium_ua_client_hints(os, major, "Brave", &reduced, &reduced);
-    hints.model = String::new();
-    hints.sent_hints = Some(
-        BRAVE_SENT_HINTS
-            .iter()
-            .copied()
-            .map(ToString::to_string)
-            .collect(),
-    );
-    BrowserProfile {
-        farble_accept_language: true,
-        multipart: Some(crate::BoundaryStyle::WebKit),
-        language_source: Some(match os {
-            Os::Android => LanguageSource::DeviceThenTable(UiTable::ChromiumAndroid),
-            _ => LanguageSource::UiTable(UiTable::Chromium),
-        }),
-        header_family: Some(HeaderFamily::Chromium),
-        ua_client_hints: Some(hints),
-        quic: Some(chromium_quic(&tls)),
-        tls,
-        http2: chrome_http2(),
-        headers,
-    }
+    let release = ChromiumRelease {
+        chromium_major: major,
+        brand_major: major,
+        brand_full: &reduced,
+        chromium_full: &reduced,
+        opera: None,
+    };
+    chromium_profile(&BRAVE, &release, os, None)
 }

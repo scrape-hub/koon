@@ -2,7 +2,7 @@
 name = "koon-node"
 version.workspace = true
 edition.workspace = true
-rust-version = "1.88"
+rust-version = "1.95"
 license.workspace = true
 description = "Node.js bindings for koon browser impersonation client"
 

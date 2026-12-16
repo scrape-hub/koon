@@ -7,7 +7,7 @@ mod okhttp;
 mod opera;
 mod opera_mobile;
 #[rustfmt::skip]
-mod releases;
+pub(crate) mod releases;
 mod safari;
 mod samsung;
 
@@ -16,7 +16,6 @@ pub use accept_language::{LanguageSource, UiTable};
 pub use brave::Brave;
 pub use chrome::Chrome;
 pub use edge::Edge;
-pub(crate) use firefox::FIREFOX_WEIGHTED_ACCEPT_LANGUAGE_VERSION;
 pub use firefox::Firefox;
 pub use okhttp::OkHttp;
 pub use opera::Opera;
@@ -57,7 +56,8 @@ pub struct BrowserProfile {
 
     /// Headers of a top-level navigation. For the Chromium, Firefox, Safari and `OkHttp`
     /// [`header_family`](Self::header_family) the request builder places every header itself, so
-    /// this list's order does not reach the wire; for other clients it does.
+    /// this list's order does not reach the wire (the built-in profiles list them in that
+    /// family's navigation order); for other clients it does.
     pub headers: Vec<(String, String)>,
 
     /// The rules the request headers follow (see [`HeaderFamily`]). Every built-in profile names
@@ -294,6 +294,11 @@ fn check_platform(browser: &str, os: Os, platforms: &[Os]) -> Result<(), Error> 
             None,
         ))
     }
+}
+
+fn in_table_order(mut headers: Vec<(String, String)>, table: &[&str]) -> Vec<(String, String)> {
+    headers.sort_by_key(|(name, _)| table.iter().position(|t| t == name).unwrap_or(usize::MAX));
+    headers
 }
 
 fn last_row<T: Copy>(table: &[T]) -> T {

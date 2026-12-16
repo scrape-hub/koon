@@ -6,7 +6,7 @@ use btls::ssl::{
     ExtensionType, KeyShare, Ssl, SslConnector, SslConnectorBuilder, SslContextBuilder, SslMethod,
     SslOptions, SslRef, SslSessionCacheMode, SslVerifyMode, SslVersion,
 };
-use btls::x509::X509;
+use btls::x509::{X509, X509Ref};
 
 use super::cert_compression::{BrotliCertCompressor, ZlibCertCompressor, ZstdCertCompressor};
 use super::config::{
@@ -19,14 +19,6 @@ use super::{root_store, sigalgs};
 use crate::Error;
 
 unsafe extern "C" {
-    fn SSL_add_application_settings(
-        ssl: *mut std::ffi::c_void,
-        proto: *const u8,
-        proto_len: usize,
-        settings: *const u8,
-        settings_len: usize,
-    ) -> std::ffi::c_int;
-
     fn CRYPTO_BUFFER_POOL_new() -> *mut std::ffi::c_void;
     fn SSL_CTX_set0_buffer_pool(ctx: *mut std::ffi::c_void, pool: *mut std::ffi::c_void);
 
@@ -216,48 +208,105 @@ fn certificate_pool() -> usize {
     *POOL.get_or_init(|| unsafe { CRYPTO_BUFFER_POOL_new() } as usize)
 }
 
-const VERIFY_THREADS: usize = 2;
+pub(crate) type MissingIssuers =
+    std::sync::Arc<dyn Fn(&SslRef) -> Box<dyn Fn(&X509Ref) -> Vec<X509> + Send> + Send + Sync>;
+
+pub(crate) fn set_missing_issuers(
+    builder: &mut SslContextBuilder,
+    config: &TlsConfig,
+    issuers: Option<&MissingIssuers>,
+) {
+    if let Some(issuers) = issuers.filter(|_| !config.danger_accept_invalid_certs) {
+        let issuers = issuers.clone();
+        builder.set_missing_issuers_callback(move |ssl| issuers(ssl));
+    }
+}
+
+const VERIFY_THREADS_MAX: usize = 32;
+const VERIFY_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+
+struct VerifyPool {
+    queue: std::sync::Mutex<VerifyQueue>,
+    wake: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct VerifyQueue {
+    jobs: std::collections::VecDeque<btls::ssl::VerifyJob>,
+    idle: usize,
+    threads: usize,
+}
 
 fn spawn_verification(job: btls::ssl::VerifyJob) {
     if tokio::runtime::Handle::try_current().is_err() {
         job();
         return;
     }
-    static QUEUE: OnceLock<std::sync::mpsc::Sender<btls::ssl::VerifyJob>> = OnceLock::new();
-    let queue = QUEUE.get_or_init(|| {
-        let (sender, receiver) = std::sync::mpsc::channel::<btls::ssl::VerifyJob>();
-        let receiver = std::sync::Arc::new(std::sync::Mutex::new(receiver));
-        for n in 0..VERIFY_THREADS {
-            let receiver = receiver.clone();
-            std::thread::Builder::new()
-                .name(format!("koon-verify-{n}"))
-                .spawn(move || {
-                    loop {
-                        let job = match receiver.lock() {
-                            Ok(receiver) => receiver.recv(),
-                            Err(_) => return,
-                        };
-                        let Ok(job) = job else { return };
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
-                    }
-                })
-                .expect("failed to start a certificate verifier thread");
-        }
-        sender
+    static POOL: OnceLock<std::sync::Arc<VerifyPool>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        std::sync::Arc::new(VerifyPool {
+            queue: Default::default(),
+            wake: std::sync::Condvar::new(),
+        })
     });
-    if let Err(std::sync::mpsc::SendError(job)) = queue.send(job) {
-        job();
+    let mut queue = crate::util::lock_recover(&pool.queue);
+    queue.jobs.push_back(job);
+    if queue.idle >= queue.jobs.len() {
+        pool.wake.notify_one();
+        return;
+    }
+    if queue.threads >= VERIFY_THREADS_MAX {
+        return;
+    }
+    queue.threads += 1;
+    drop(queue);
+    let worker = pool.clone();
+    let started = std::thread::Builder::new()
+        .name("koon-verify".into())
+        .spawn(move || verify_worker(&worker));
+    if started.is_err() {
+        let mut queue = crate::util::lock_recover(&pool.queue);
+        queue.threads -= 1;
+        if let Some(job) = queue.jobs.pop_front() {
+            drop(queue);
+            job();
+        }
+    }
+}
+
+fn verify_worker(pool: &VerifyPool) {
+    let mut queue = crate::util::lock_recover(&pool.queue);
+    loop {
+        if let Some(job) = queue.jobs.pop_front() {
+            drop(queue);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            queue = crate::util::lock_recover(&pool.queue);
+            continue;
+        }
+        queue.idle += 1;
+        let (guard, timeout) = pool
+            .wake
+            .wait_timeout(queue, VERIFY_IDLE)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue = guard;
+        queue.idle -= 1;
+        if timeout.timed_out() && queue.jobs.is_empty() {
+            queue.threads -= 1;
+            return;
+        }
     }
 }
 
 pub struct TlsConnector;
 
 impl TlsConnector {
-    pub fn build_connector(
+    pub(crate) fn build_connector(
         config: &TlsConfig,
         session_cache: Option<SessionCache>,
+        issuers: Option<&MissingIssuers>,
     ) -> Result<SslConnector, Error> {
         let mut builder = Self::builder(config)?;
+        set_missing_issuers(&mut builder, config, issuers);
 
         if let Some(cache) = session_cache {
             builder.set_session_cache_mode(SslSessionCacheMode::CLIENT);
@@ -302,12 +351,9 @@ impl TlsConnector {
     ) -> Result<Ssl, Error> {
         let mut cfg = connector.configure()?;
 
-        let alpn: &[AlpnProtocol] = if force_h1_only {
-            &[AlpnProtocol::Http11]
-        } else {
-            &config.alpn
-        };
-        cfg.set_alpn_protos(&build_alpn_wire(alpn))?;
+        if force_h1_only {
+            cfg.set_alpn_protos(&build_alpn_wire(&[AlpnProtocol::Http11]))?;
+        }
 
         if let Some(ech_bytes) = ech_config_list {
             cfg.set_ech_config_list(ech_bytes).map_err(|e| {
@@ -320,23 +366,11 @@ impl TlsConnector {
             cfg.set_alps_use_new_codepoint(codepoint == AlpsCodepoint::New);
 
             let alps_settings: [u8; 6] = [0x00, 0x09, 0x00, 0x00, 0x00, 0x01];
-            let proto = b"h2";
-            let ssl_ptr = &*cfg as *const btls::ssl::SslRef as *mut std::ffi::c_void;
-            let ret = unsafe {
-                SSL_add_application_settings(
-                    ssl_ptr,
-                    proto.as_ptr(),
-                    proto.len(),
-                    alps_settings.as_ptr(),
-                    alps_settings.len(),
-                )
-            };
-            if ret != 1 {
-                return Err(Error::ConnectionFailed(
-                    "Failed to set ALPS application settings".into(),
-                    None,
-                ));
-            }
+            cfg.add_application_settings(b"h2", Some(&alps_settings))
+                .map_err(|e| {
+                    let message = format!("Failed to set ALPS application settings: {e}");
+                    Error::ConnectionFailed(message, crate::error::boxed(e))
+                })?;
         }
 
         if config.danger_accept_invalid_certs {
@@ -388,6 +422,7 @@ fn set_ech_grease(
         } else {
             HpkeAead::CHACHA20_POLY1305
         })?;
+        ssl.set_ech_grease_random_enc(true);
         let psk = offered_psk(ssl, quic);
         let padding = ech_grease::Padding {
             name_len,
@@ -445,7 +480,7 @@ pub fn configure_quic_ssl(
 ) -> Result<(), Error> {
     if let Some(codepoint) = config.alps {
         ssl.set_alps_use_new_codepoint(codepoint == AlpsCodepoint::New);
-        ssl.add_application_settings(b"h3")?;
+        ssl.add_application_settings(b"h3", None)?;
     }
     set_key_shares(ssl, config)?;
     if let Some(bytes) = config.server_padding {
@@ -466,10 +501,10 @@ pub fn configure_quic_ssl(
 pub fn shuffle_client_trust_anchors(config: &mut TlsConfig) {
     use rand::seq::SliceRandom;
 
-    if config.trust_anchor_order == TrustAnchorOrder::ShuffledPerClient {
-        if let Some(ids) = &mut config.trust_anchor_ids {
-            ids.shuffle(&mut rand::rng());
-        }
+    if config.trust_anchor_order == TrustAnchorOrder::ShuffledPerClient
+        && let Some(ids) = &mut config.trust_anchor_ids
+    {
+        ids.shuffle(&mut rand::rng());
     }
 }
 
@@ -484,10 +519,10 @@ pub fn draw_server_padding(profile: &mut crate::BrowserProfile) {
     if let Some(padding) = drawn {
         profile.tls.server_padding = padding;
     }
-    if let Some(tls) = profile.quic.as_mut().and_then(|q| q.tls.as_mut()) {
-        if let Some(trial) = tls.server_padding_trial.take() {
-            tls.server_padding = drawn.unwrap_or_else(|| trial.draw(&mut rng, now));
-        }
+    if let Some(tls) = profile.quic.as_mut().and_then(|q| q.tls.as_mut())
+        && let Some(trial) = tls.server_padding_trial.take()
+    {
+        tls.server_padding = drawn.unwrap_or_else(|| trial.draw(&mut rng, now));
     }
 }
 

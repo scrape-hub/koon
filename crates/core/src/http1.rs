@@ -18,6 +18,7 @@ const MAX_CHUNK_LINE: usize = 4096;
 pub struct ResponseHead {
     pub status: u16,
     pub minor_version: u8,
+    pub reason: String,
     pub headers: Vec<(String, String)>,
 }
 
@@ -37,12 +38,15 @@ impl ResponseHead {
             .map(|(_, v)| v.as_str())
     }
 
-    fn tokens(&self, name: &str) -> Vec<String> {
+    fn tokens<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
         self.header_values(name)
             .flat_map(|v| v.split(','))
-            .map(|t| t.trim().to_ascii_lowercase())
+            .map(str::trim)
             .filter(|t| !t.is_empty())
-            .collect()
+    }
+
+    fn has_token(&self, name: &str, token: &str) -> bool {
+        self.tokens(name).any(|t| t.eq_ignore_ascii_case(token))
     }
 
     pub(crate) fn framing(&self, method: &Method) -> Result<BodyFraming, Error> {
@@ -54,40 +58,28 @@ impl ResponseHead {
             return Ok(BodyFraming::Empty);
         }
 
-        let codings = self.tokens("transfer-encoding");
-        if !codings.is_empty() {
-            return Ok(if codings.last().map(String::as_str) == Some("chunked") {
-                BodyFraming::Chunked
-            } else {
-                BodyFraming::UntilClose
-            });
+        let mut codings = self.tokens("transfer-encoding").peekable();
+        if codings.peek().is_some() {
+            return Ok(
+                if codings
+                    .last()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("chunked"))
+                {
+                    BodyFraming::Chunked
+                } else {
+                    BodyFraming::UntilClose
+                },
+            );
         }
 
-        let mut length: Option<u64> = None;
-        for value in self.header_values("content-length") {
-            for part in value.split(',') {
-                let part = part.trim();
-                if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(Error::Protocol(
-                        format!("invalid Content-Length: {value}"),
-                        None,
-                    ));
-                }
-                let parsed: u64 = part.parse().map_err(|e| {
-                    let message = format!("invalid Content-Length: {value}");
-                    Error::Protocol(message, crate::error::boxed(e))
-                })?;
-                match length {
-                    Some(existing) if existing != parsed => {
-                        return Err(Error::Protocol(
-                            "conflicting Content-Length values".into(),
-                            None,
-                        ));
-                    }
-                    _ => length = Some(parsed),
-                }
+        let length = content_length(self.header_values("content-length")).map_err(|e| match e {
+            ContentLengthError::Invalid { value, .. } => {
+                Error::Protocol(format!("invalid Content-Length: {value}"), None)
             }
-        }
+            ContentLengthError::Conflicting => {
+                Error::Protocol("conflicting Content-Length values".into(), None)
+            }
+        })?;
 
         Ok(match length {
             Some(len) => BodyFraming::Length(len),
@@ -104,12 +96,39 @@ impl ResponseHead {
         if has_te && has_cl {
             return false;
         }
-        let connection = self.tokens("connection");
-        if connection.iter().any(|t| t == "close") {
+        if self.has_token("connection", "close") {
             return false;
         }
-        self.minor_version >= 1 || connection.iter().any(|t| t == "keep-alive")
+        self.minor_version >= 1 || self.has_token("connection", "keep-alive")
     }
+}
+
+pub(crate) enum ContentLengthError {
+    Invalid { value: String, part: String },
+    Conflicting,
+}
+
+pub(crate) fn content_length<'a>(
+    values: impl Iterator<Item = &'a str>,
+) -> Result<Option<u64>, ContentLengthError> {
+    let mut length: Option<u64> = None;
+    for value in values {
+        for part in value.split(',').map(str::trim) {
+            let invalid = || ContentLengthError::Invalid {
+                value: value.to_string(),
+                part: part.to_string(),
+            };
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            let parsed: u64 = part.parse().map_err(|_| invalid())?;
+            if length.is_some_and(|existing| existing != parsed) {
+                return Err(ContentLengthError::Conflicting);
+            }
+            length = Some(parsed);
+        }
+    }
+    Ok(length)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,6 +335,7 @@ impl<S: AsyncRead + Unpin> BodyReader<S> {
         Ok(ResponseHead {
             status: head.status,
             minor_version: head.minor_version,
+            reason: head.reason,
             headers: head.headers,
         })
     }
@@ -513,6 +533,7 @@ pub fn find_header_end(buf: &[u8]) -> Option<usize> {
 
 pub struct UpgradeResponse {
     pub status: u16,
+    pub reason: String,
     pub headers: Vec<(String, String)>,
     pub leftover: Bytes,
 }
@@ -525,6 +546,7 @@ pub async fn read_response_headers<S: AsyncRead + Unpin>(
     let (_, leftover) = reader.into_parts();
     Ok(UpgradeResponse {
         status: head.status,
+        reason: head.reason,
         headers: head.headers,
         leftover,
     })

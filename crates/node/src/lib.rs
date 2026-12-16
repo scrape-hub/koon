@@ -1,17 +1,14 @@
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use http::Method;
 use indexmap::IndexMap;
+use koon_core::binding::{self, Parked, StreamState};
 use koon_core::header_value;
 use koon_core::multipart::Multipart;
 use koon_core::options::{Hook, Kind, OptionError, Options, Scope, Target, Value};
 use koon_core::profile::BrowserProfile;
-use koon_core::{
-    Body, Client, CookieParams, Error as KoonError, PartitionKey, ProxyServer, SkippedCookie,
-    WsMessage,
-};
+use koon_core::{Body, Client, CookieParams, Error as KoonError, SkippedCookie, WsMessage};
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ErrorStrategy, ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi::{JsFunction, JsObject, JsString, JsUnknown, NapiRaw, NapiValue, Ref, Status, ValueType};
@@ -19,15 +16,21 @@ use napi_derive::napi;
 
 /// Install a panic hook that logs to stderr before aborting.
 /// This captures Rust panics that would otherwise silently crash the Node.js process.
+static RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
+
+fn runtime() -> &'static tokio::runtime::Handle {
+    RUNTIME.get().expect("the module is initialised")
+}
+
 #[napi::module_init]
 fn init_module() {
-    create_custom_tokio_runtime(
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("failed to start the tokio runtime"),
-    );
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("failed to start the tokio runtime");
+    let _ = RUNTIME.set(runtime.handle().clone());
+    create_custom_tokio_runtime(runtime);
     std::panic::set_hook(Box::new(|info| {
         let thread = std::thread::current();
         let thread_name = thread.name().unwrap_or("<unnamed>");
@@ -168,14 +171,27 @@ fn headers(headers: Option<Headers>) -> Vec<(String, String)> {
     headers.unwrap_or_default().0
 }
 
-fn to_koon_headers(headers: &[(String, String)]) -> Vec<KoonHeader> {
-    headers
-        .iter()
-        .map(|(name, value)| KoonHeader {
-            name: name.clone(),
-            value: value.clone(),
-        })
-        .collect()
+/// Headers as an array of `{ name, value }` objects, built from the pairs where they are, with
+/// the two key strings made once for the whole array.
+struct HeaderArray<T>(T);
+
+impl<T: AsRef<[(String, String)]>> ToNapiValue for HeaderArray<T> {
+    unsafe fn to_napi_value(
+        env: napi::sys::napi_env,
+        array: Self,
+    ) -> Result<napi::sys::napi_value> {
+        let env = unsafe { Env::from_raw(env) };
+        let pairs = array.0.as_ref();
+        let (name_key, value_key) = (env.create_string("name")?, env.create_string("value")?);
+        let mut list = env.create_array_with_length(pairs.len())?;
+        for (index, (name, value)) in pairs.iter().enumerate() {
+            let mut header = env.create_object()?;
+            header.set_property(name_key, env.create_string(name)?)?;
+            header.set_property(value_key, env.create_string(value)?)?;
+            list.set_element(index as u32, header)?;
+        }
+        Ok(unsafe { list.raw() })
+    }
 }
 
 fn to_js<T: ToNapiValue>(env: Env, value: T) -> Result<JsUnknown> {
@@ -212,7 +228,8 @@ impl JsCache {
 }
 
 type RequestHookFn = ThreadsafeFunction<(String, String), ErrorStrategy::Fatal>;
-type ResponseHookFn = ThreadsafeFunction<(u16, String, Vec<KoonHeader>), ErrorStrategy::Fatal>;
+type ResponseHookFn =
+    ThreadsafeFunction<(u16, String, HeaderArray<Vec<(String, String)>>), ErrorStrategy::Fatal>;
 
 /// What a hook's wrapper (`safeHook` in index.js) returned: `true` to go
 /// on, `false` to stop a redirect, or the id under which it keeps the value
@@ -269,7 +286,11 @@ fn on_response_hook(
 ) -> impl Fn(u16, &str, &[(String, String)]) -> std::result::Result<(), KoonError> + Send + Sync + 'static
 {
     move |status: u16, url: &str, headers: &[(String, String)]| {
-        call_hook(&tsfn, (status, url.to_string(), to_koon_headers(headers))).map(drop)
+        call_hook(
+            &tsfn,
+            (status, url.to_string(), HeaderArray(headers.to_vec())),
+        )
+        .map(drop)
     }
 }
 
@@ -281,7 +302,10 @@ fn on_redirect_hook(
 + Sync
 + 'static {
     move |status: u16, url: &str, headers: &[(String, String)]| {
-        call_hook(&tsfn, (status, url.to_string(), to_koon_headers(headers)))
+        call_hook(
+            &tsfn,
+            (status, url.to_string(), HeaderArray(headers.to_vec())),
+        )
     }
 }
 
@@ -506,34 +530,34 @@ impl TryFrom<KoonCookie> for CookieParams {
     type Error = napi::Error;
 
     fn try_from(cookie: KoonCookie) -> Result<Self> {
-        let partition_key = partition_key(
-            cookie.partition_key,
-            cookie.cr_has_cross_site_ancestor,
-            cookie.partition_key_opaque,
-        )?;
-        Ok(Self {
+        let (top_level_site, cross_site_ancestor) =
+            partition_key(cookie.partition_key, cookie.cr_has_cross_site_ancestor)?;
+        Ok(binding::CookieFields {
             name: cookie.name,
             value: cookie.value,
             domain: cookie.domain,
             path: cookie.path,
             url: cookie.url,
             expires: cookie.expires,
-            http_only: cookie.http_only.unwrap_or(false),
-            secure: cookie.secure.unwrap_or(false),
+            http_only: cookie.http_only,
+            secure: cookie.secure,
             same_site: cookie.same_site,
             host_only: cookie.host_only,
-            partition_key,
-        })
+            top_level_site,
+            cross_site_ancestor,
+            partition_key_opaque: cookie.partition_key_opaque,
+        }
+        .into())
     }
 }
 
-/// A cookie's partition key from CDP's or Playwright's fields.
+/// A cookie's partition key from CDP's or Playwright's fields: the top-level site and whether
+/// a cross-site ancestor is involved.
 fn partition_key(
     key: Option<JsUnknown>,
     cross_site_ancestor: Option<bool>,
-    opaque: Option<bool>,
-) -> Result<Option<PartitionKey>> {
-    let (top_level_site, cross_site_ancestor) = match key {
+) -> Result<(Option<String>, Option<bool>)> {
+    Ok(match key {
         None => (None, cross_site_ancestor),
         Some(key) => match key.get_type()? {
             ValueType::Null => (None, cross_site_ancestor),
@@ -554,12 +578,7 @@ fn partition_key(
                 ));
             }
         },
-    };
-    Ok(PartitionKey::from_export(
-        top_level_site,
-        cross_site_ancestor,
-        opaque == Some(true),
-    ))
+    })
 }
 
 /// A cookie as `cookies()` returns it, in the shape `setCookies()` takes.
@@ -578,8 +597,8 @@ pub struct KoonExportedCookie {
     pub partition_key: Option<String>,
 }
 
-impl From<CookieParams> for KoonExportedCookie {
-    fn from(cookie: CookieParams) -> Self {
+impl From<binding::ExportedCookie> for KoonExportedCookie {
+    fn from(cookie: binding::ExportedCookie) -> Self {
         Self {
             name: cookie.name,
             value: cookie.value,
@@ -590,11 +609,7 @@ impl From<CookieParams> for KoonExportedCookie {
             http_only: cookie.http_only,
             same_site: cookie.same_site,
             host_only: cookie.host_only,
-            partition_key: cookie
-                .partition_key
-                .as_ref()
-                .and_then(PartitionKey::top_level_site)
-                .map(String::from),
+            partition_key: cookie.partition_key,
         }
     }
 }
@@ -618,13 +633,6 @@ impl From<SkippedCookie> for KoonSkippedCookie {
     }
 }
 
-/// A header as a name-value object; an array of these keeps duplicates.
-#[napi(object)]
-pub struct KoonHeader {
-    pub name: String,
-    pub value: String,
-}
-
 /// A field of a multipart/form-data request: `value` or `fileData`.
 #[napi(object)]
 pub struct KoonMultipartField {
@@ -636,33 +644,21 @@ pub struct KoonMultipartField {
 }
 
 fn build_multipart(fields: Vec<KoonMultipartField>) -> Result<Multipart> {
-    let mut multipart = Multipart::new();
-    for field in fields {
-        if field.value.is_some() && field.file_data.is_some() {
-            return Err(invalid_argument(format!(
-                "multipart field '{}' has both value and fileData",
-                field.name
-            )));
-        }
-        multipart = if let Some(data) = field.file_data {
-            multipart.file(
-                field.name,
-                field.filename.unwrap_or_else(|| "file".to_string()),
-                field
-                    .content_type
-                    .unwrap_or_else(|| "application/octet-stream".to_string()),
-                data.into(),
-            )
-        } else if let Some(value) = field.value {
-            multipart.text(field.name, value)
-        } else {
-            return Err(invalid_argument(format!(
-                "multipart field '{}' has neither value nor fileData",
-                field.name
-            )));
-        };
-    }
-    Ok(multipart)
+    const ERRORS: binding::FieldErrors = binding::FieldErrors {
+        both: |name| format!("multipart field '{name}' has both value and fileData"),
+        neither: |name| format!("multipart field '{name}' has neither value nor fileData"),
+    };
+    binding::build_multipart(
+        fields.into_iter().map(|field| binding::FormField {
+            name: field.name,
+            value: field.value,
+            file_data: field.file_data.map(Into::into),
+            filename: field.filename,
+            content_type: field.content_type,
+        }),
+        &ERRORS,
+    )
+    .map_err(invalid_argument)
 }
 
 /// A multipart/form-data body with its Content-Type (`koonFetch` sends a
@@ -767,13 +763,13 @@ impl KoonResponse {
     #[napi(getter)]
     pub fn headers(&self, env: Env) -> Result<JsUnknown> {
         self.headers_js
-            .get_or_init(env, || to_koon_headers(&self.headers))
+            .get_or_init(env, || HeaderArray(self.headers.as_slice()))
     }
 
     #[napi(getter)]
     pub fn request_headers(&self, env: Env) -> Result<JsUnknown> {
         self.request_headers_js
-            .get_or_init(env, || to_koon_headers(&self.request_headers))
+            .get_or_init(env, || HeaderArray(self.request_headers.as_slice()))
     }
 
     #[napi(getter)]
@@ -844,8 +840,48 @@ impl Koon {
             .map_err(|e| koon_napi_error(KoonError::Json(e)))
     }
 
-    /// Start a request; index.js defines `request()` and the verbs (get,
-    /// post, ...) on top of this.
+    /// Send a request; index.js defines `request()` and the verbs (get, post, ...) on top of
+    /// this and of `_start`, which index.js uses where an `AbortSignal` may cancel it.
+    #[napi(js_name = "_request")]
+    pub async fn request(
+        &self,
+        method: String,
+        url: String,
+        body: Option<Either<String, Buffer>>,
+        options: Opts<RequestScope>,
+    ) -> Result<KoonResponse> {
+        let started = self.buffered(method, url, body, options)?.await;
+        buffered(started)
+    }
+
+    /// Send a multipart request (`postMultipart()` in index.js).
+    #[napi(js_name = "_requestMultipart")]
+    pub async fn request_multipart(
+        &self,
+        url: String,
+        fields: Vec<KoonMultipartField>,
+        options: Opts<RequestScope>,
+    ) -> Result<KoonResponse> {
+        buffered(self.multipart(url, fields, options)?.await)
+    }
+
+    /// Send a streaming request (`requestStreaming()` in index.js, koonFetch).
+    #[napi(js_name = "_requestStreaming")]
+    pub async fn request_streaming(
+        &self,
+        method: String,
+        url: String,
+        body: Option<Either<String, Buffer>>,
+        options: Opts<StreamScope>,
+    ) -> Result<KoonStreamingResponse> {
+        match self.streaming(method, url, body, options)?.await {
+            Ok(Started::Streaming(response)) => Ok(response.into()),
+            Ok(Started::Buffered(_)) => unreachable!("a streaming request streams"),
+            Err(error) => Err(koon_napi_error(error)),
+        }
+    }
+
+    /// Start a request as a task of its own, which index.js can cancel.
     #[napi(js_name = "_start")]
     pub fn start(
         &self,
@@ -854,16 +890,12 @@ impl Koon {
         body: Option<Either<String, Buffer>>,
         options: Opts<RequestScope>,
     ) -> Result<KoonPendingResponse> {
-        let (method, body) = method_and_body(&method, body)?;
-        let options = options.into_inner().request_options();
-        let client = self.client.clone();
-        Ok(KoonPendingResponse::spawn(async move {
-            let response = client.send(method, &url, body, options).await?;
-            Ok(Started::Buffered(response))
-        }))
+        Ok(KoonPendingResponse::spawn(
+            self.buffered(method, url, body, options)?,
+        ))
     }
 
-    /// Start a multipart request (`postMultipart()` in index.js).
+    /// Start a multipart request as a task of its own.
     #[napi(js_name = "_startMultipart")]
     pub fn start_multipart(
         &self,
@@ -871,16 +903,12 @@ impl Koon {
         fields: Vec<KoonMultipartField>,
         options: Opts<RequestScope>,
     ) -> Result<KoonPendingResponse> {
-        let multipart = build_multipart(fields)?;
-        let options = options.into_inner().request_options();
-        let client = self.client.clone();
-        Ok(KoonPendingResponse::spawn(async move {
-            let response = client.post_multipart(&url, multipart, options).await?;
-            Ok(Started::Buffered(response))
-        }))
+        Ok(KoonPendingResponse::spawn(
+            self.multipart(url, fields, options)?,
+        ))
     }
 
-    /// Start a streaming request (`requestStreaming()` in index.js, koonFetch).
+    /// Start a streaming request as a task of its own.
     #[napi(js_name = "_startStreaming")]
     pub fn start_streaming(
         &self,
@@ -889,18 +917,9 @@ impl Koon {
         body: Option<Either<String, Buffer>>,
         options: Opts<StreamScope>,
     ) -> Result<KoonPendingResponse> {
-        let (method, body) = method_and_body(&method, body)?;
-        let options = options.into_inner();
-        let decode = options.decode();
-        let options = options.request_options();
-        let client = self.client.clone();
-        Ok(KoonPendingResponse::spawn(async move {
-            let mut response = client.send_streaming(method, &url, body, options).await?;
-            if decode {
-                response.decode_content();
-            }
-            Ok(Started::Streaming(response))
-        }))
+        Ok(KoonPendingResponse::spawn(
+            self.streaming(method, url, body, options)?,
+        ))
     }
 
     /// A multipart/form-data body with the boundary of the profile's
@@ -979,7 +998,7 @@ impl Koon {
         self.client
             .cookie_params()
             .into_iter()
-            .map(KoonExportedCookie::from)
+            .map(|cookie| binding::ExportedCookie::from(cookie).into())
             .collect()
     }
 
@@ -1008,18 +1027,83 @@ impl Koon {
             .websocket_with_headers(&url, self::headers(headers))
             .await
             .map_err(koon_napi_error)?;
-        Ok(KoonWebSocket { socket })
+        Ok(KoonWebSocket {
+            socket: Arc::new(socket),
+            parked: Parked::default(),
+        })
+    }
+}
+
+impl Koon {
+    /// A request, sent buffered.
+    fn buffered(
+        &self,
+        method: String,
+        url: String,
+        body: Option<Either<String, Buffer>>,
+        options: Opts<RequestScope>,
+    ) -> Result<impl Future<Output = StartedResult> + Send + 'static> {
+        let (method, body) = method_and_body(&method, body)?;
+        let options = options.into_inner().request_options();
+        let client = self.client.clone();
+        Ok(async move {
+            let response = client.send(method, &url, body, options).await?;
+            Ok(Started::Buffered(response))
+        })
+    }
+
+    /// A multipart POST, sent like any other request.
+    fn multipart(
+        &self,
+        url: String,
+        fields: Vec<KoonMultipartField>,
+        options: Opts<RequestScope>,
+    ) -> Result<impl Future<Output = StartedResult> + Send + 'static> {
+        let form = build_multipart(fields)?;
+        let mut options = options.into_inner().request_options();
+        let body = binding::encode_multipart(&self.client, form, &mut options);
+        let client = self.client.clone();
+        Ok(async move {
+            let response = client.send(Method::POST, &url, body, options).await?;
+            Ok(Started::Buffered(response))
+        })
+    }
+
+    /// A request whose body is read by the caller.
+    fn streaming(
+        &self,
+        method: String,
+        url: String,
+        body: Option<Either<String, Buffer>>,
+        options: Opts<StreamScope>,
+    ) -> Result<impl Future<Output = StartedResult> + Send + 'static> {
+        let (method, body) = method_and_body(&method, body)?;
+        let options = options.into_inner();
+        let decode = options.decode();
+        let options = options.request_options();
+        let client = self.client.clone();
+        Ok(async move {
+            let mut response = client.send_streaming(method, &url, body, options).await?;
+            if decode {
+                response.decode_content();
+            }
+            Ok(Started::Streaming(response))
+        })
+    }
+}
+
+/// The response of a request sent buffered.
+fn buffered(started: StartedResult) -> Result<KoonResponse> {
+    match started {
+        Ok(Started::Buffered(response)) => Ok(response.into()),
+        Ok(Started::Streaming(_)) => unreachable!("a buffered request is buffered"),
+        Err(error) => Err(koon_napi_error(error)),
     }
 }
 
 /// Reading a streaming body after `collect()` read it or `cancel()`
 /// dropped it: the core's `BODY_ERROR`, as in the Python binding.
-fn stream_consumed() -> napi::Error {
-    koon_napi_error(KoonError::Body(
-        "the response body was already read by collect() or cancelled".into(),
-        None,
-    ))
-}
+const STREAM_CONSUMED: &str = "the response body was already read by collect() or cancelled";
 
 /// What a started request settles with.
 enum Started {
@@ -1099,21 +1183,16 @@ pub struct KoonStreamingResponse {
     tls_resumed: bool,
     connection_reused: bool,
     bytes_sent: u64,
-    /// Updated after each chunk, so `bytesReceived()` does not wait for the
-    /// lock a pending `nextChunk()`/`collect()` holds.
-    bytes_received: AtomicU64,
     headers_js: JsCache,
     request_headers_js: JsCache,
-    /// Set by `cancel()`; a pending `nextChunk()` then drops the body.
-    cancelled: tokio::sync::watch::Sender<bool>,
-    inner: tokio::sync::Mutex<Option<koon_core::StreamingResponse>>,
+    state: StreamState,
 }
 
 impl From<koon_core::StreamingResponse> for KoonStreamingResponse {
     fn from(mut response: koon_core::StreamingResponse) -> Self {
         Self {
             status: response.status,
-            headers: response.headers.clone(),
+            headers: response.take_headers(),
             request_headers: std::mem::take(&mut response.request_headers),
             version: std::mem::take(&mut response.version),
             url: std::mem::take(&mut response.url),
@@ -1121,11 +1200,9 @@ impl From<koon_core::StreamingResponse> for KoonStreamingResponse {
             tls_resumed: response.tls_resumed,
             connection_reused: response.connection_reused,
             bytes_sent: response.bytes_sent(),
-            bytes_received: AtomicU64::new(response.bytes_received()),
             headers_js: JsCache::default(),
             request_headers_js: JsCache::default(),
-            cancelled: tokio::sync::watch::Sender::new(false),
-            inner: tokio::sync::Mutex::new(Some(response)),
+            state: StreamState::new(response, STREAM_CONSUMED),
         }
     }
 }
@@ -1153,13 +1230,13 @@ impl KoonStreamingResponse {
     #[napi(getter)]
     pub fn headers(&self, env: Env) -> Result<JsUnknown> {
         self.headers_js
-            .get_or_init(env, || to_koon_headers(&self.headers))
+            .get_or_init(env, || HeaderArray(self.headers.as_slice()))
     }
 
     #[napi(getter)]
     pub fn request_headers(&self, env: Env) -> Result<JsUnknown> {
         self.request_headers_js
-            .get_or_init(env, || to_koon_headers(&self.request_headers))
+            .get_or_init(env, || HeaderArray(self.request_headers.as_slice()))
     }
 
     #[napi(getter)]
@@ -1194,31 +1271,27 @@ impl KoonStreamingResponse {
 
     #[napi]
     pub fn bytes_received(&self) -> f64 {
-        self.bytes_received.load(Ordering::Relaxed) as f64
+        self.state.bytes_received() as f64
     }
 
     /// The next body chunk, or null when the body is complete.
     #[napi]
     pub async fn next_chunk(&self) -> Result<Option<Buffer>> {
-        let mut cancelled = self.cancelled.subscribe();
-        let mut guard = self.inner.lock().await;
-        let read = {
-            let response = guard.as_mut().ok_or_else(stream_consumed)?;
-            tokio::select! {
-                chunk = response.next_chunk() => Some(chunk),
-                _ = cancelled.wait_for(|cancelled| *cancelled) => None,
-            }
-        };
-        let Some(chunk) = read else {
-            guard.take();
-            return Err(stream_consumed());
-        };
-        let chunk = chunk.transpose().map_err(koon_napi_error)?;
-        if let Some(response) = guard.as_ref() {
-            self.bytes_received
-                .store(response.bytes_received(), Ordering::Relaxed);
-        }
+        let chunk = self.state.next_chunk().await.map_err(koon_napi_error)?;
         Ok(chunk.map(Buffer::from))
+    }
+
+    /// `nextChunk()` where the chunk is there already, which index.js tries first: the chunk, null
+    /// at the end of the body, or `undefined` when a read is pending, which `nextChunk()` then
+    /// goes on with.
+    #[napi(js_name = "_tryNextChunk")]
+    pub fn try_next_chunk(&self, env: Env) -> Result<JsUnknown> {
+        match self.state.try_next_chunk(runtime()) {
+            None => Ok(env.get_undefined()?.into_unknown()),
+            Some(Ok(Some(chunk))) => to_js(env, Buffer::from(chunk)),
+            Some(Ok(None)) => Ok(env.get_null()?.into_unknown()),
+            Some(Err(error)) => Err(koon_napi_error(error)),
+        }
     }
 
     /// Decode the body's Content-Encoding from now on, before the first
@@ -1226,14 +1299,7 @@ impl KoonStreamingResponse {
     /// headers stay as received.
     #[napi(js_name = "_decodeContent")]
     pub fn decode_content(&self) -> Result<bool> {
-        let mut guard = self.inner.try_lock().map_err(|_| {
-            koon_napi_error(KoonError::Body(
-                "the response body is being read".into(),
-                None,
-            ))
-        })?;
-        let response = guard.as_mut().ok_or_else(stream_consumed)?;
-        Ok(response.decode_content())
+        self.state.decode_content().map_err(koon_napi_error)
     }
 
     /// Drop the rest of the body without reading it: the stream is closed
@@ -1242,23 +1308,13 @@ impl KoonStreamingResponse {
     /// the loop is left early; koonFetch when its body is cancelled.
     #[napi]
     pub fn cancel(&self) {
-        self.cancelled.send_replace(true);
-        if let Ok(mut guard) = self.inner.try_lock() {
-            guard.take();
-        }
+        self.state.cancel();
     }
 
     /// The rest of the body as one Buffer. Consumes the stream.
     #[napi]
     pub async fn collect(&self) -> Result<Buffer> {
-        let mut cancelled = self.cancelled.subscribe();
-        let mut response = self.inner.lock().await.take().ok_or_else(stream_consumed)?;
-        let body = tokio::select! {
-            body = response.collect_body() => body.map_err(koon_napi_error)?,
-            _ = cancelled.wait_for(|cancelled| *cancelled) => return Err(stream_consumed()),
-        };
-        self.bytes_received
-            .store(response.bytes_received(), Ordering::Relaxed);
+        let body = self.state.collect().await.map_err(koon_napi_error)?;
         Ok(body.into())
     }
 }
@@ -1267,7 +1323,29 @@ impl KoonStreamingResponse {
 /// locks, so a pending `receive()` does not block `send()` or `close()`.
 #[napi]
 pub struct KoonWebSocket {
-    socket: koon_core::WebSocket,
+    socket: Arc<koon_core::WebSocket>,
+    /// A `receive()` that `_tryReceive()` found not ready.
+    parked: Parked<std::result::Result<Option<WsMessage>, KoonError>>,
+}
+
+fn ws_message(message: WsMessage) -> KoonWsMessage {
+    match message {
+        WsMessage::Text(text) => KoonWsMessage {
+            is_text: true,
+            data: text.into_bytes().into(),
+        },
+        WsMessage::Binary(data) => KoonWsMessage {
+            is_text: false,
+            data: data.into(),
+        },
+    }
+}
+
+impl KoonWebSocket {
+    fn receive_boxed(&self) -> binding::Boxed<std::result::Result<Option<WsMessage>, KoonError>> {
+        let socket = self.socket.clone();
+        Box::pin(async move { socket.receive().await })
+    }
 }
 
 #[napi]
@@ -1285,17 +1363,25 @@ impl KoonWebSocket {
     /// The next message, or null once the connection is closed.
     #[napi]
     pub async fn receive(&self) -> Result<Option<KoonWsMessage>> {
-        let message = self.socket.receive().await.map_err(koon_napi_error)?;
-        Ok(message.map(|message| match message {
-            WsMessage::Text(text) => KoonWsMessage {
-                is_text: true,
-                data: text.into_bytes().into(),
-            },
-            WsMessage::Binary(data) => KoonWsMessage {
-                is_text: false,
-                data: data.into(),
-            },
-        }))
+        let message = self
+            .parked
+            .next(|| self.receive_boxed())
+            .await
+            .map_err(koon_napi_error)?;
+        Ok(message.map(ws_message))
+    }
+
+    /// `receive()` where the message is there already, which index.js tries first: the message,
+    /// null once the connection is closed, or `undefined` when a read is pending, which
+    /// `receive()` then goes on with.
+    #[napi(js_name = "_tryReceive")]
+    pub fn try_receive(&self, env: Env) -> Result<JsUnknown> {
+        match self.parked.try_now(runtime(), || self.receive_boxed()) {
+            None => Ok(env.get_undefined()?.into_unknown()),
+            Some(Ok(Some(message))) => to_js(env, ws_message(message)),
+            Some(Ok(None)) => Ok(env.get_null()?.into_unknown()),
+            Some(Err(error)) => Err(koon_napi_error(error)),
+        }
     }
 
     #[napi]
@@ -1308,13 +1394,6 @@ impl KoonWebSocket {
     }
 }
 
-type RunningProxy = Arc<std::sync::Mutex<Option<ProxyServer>>>;
-
-/// Every proxy started and not shut down yet: a server stops once dropped,
-/// and a `KoonProxy` the garbage collector takes must not take its server
-/// with it.
-static RUNNING_PROXIES: std::sync::Mutex<Vec<RunningProxy>> = std::sync::Mutex::new(Vec::new());
-
 /// A local MITM proxy that forwards intercepted traffic with koon's
 /// fingerprinted TLS/HTTP2 stack.
 #[napi]
@@ -1325,8 +1404,7 @@ pub struct KoonProxy {
     pub url: String,
     #[napi(readonly)]
     pub ca_cert_path: String,
-    ca_cert_pem: Vec<u8>,
-    server: RunningProxy,
+    handle: binding::ProxyHandle,
 }
 
 #[napi]
@@ -1337,42 +1415,27 @@ impl KoonProxy {
             .into_inner()
             .proxy_config()
             .map_err(koon_napi_error)?;
-        let server = ProxyServer::start(config).await.map_err(koon_napi_error)?;
-        let proxy = Self {
-            port: server.port(),
-            url: server.url(),
-            ca_cert_path: server.ca_cert_path().to_string_lossy().into_owned(),
-            ca_cert_pem: server.ca_cert_pem().map_err(koon_napi_error)?,
-            server: Arc::new(std::sync::Mutex::new(Some(server))),
-        };
-        RUNNING_PROXIES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(proxy.server.clone());
-        Ok(proxy)
+        let handle = binding::ProxyHandle::start(config)
+            .await
+            .map_err(koon_napi_error)?;
+        Ok(Self {
+            port: handle.port,
+            url: handle.url.clone(),
+            ca_cert_path: handle.ca_cert_path.clone(),
+            handle,
+        })
     }
 
     #[napi]
     pub fn ca_cert_pem(&self) -> Buffer {
-        self.ca_cert_pem.clone().into()
+        self.handle.ca_cert_pem.clone().into()
     }
 
     /// Stop accepting and close every open connection. Idempotent. A
     /// promise, like `Koon.shutdown()` and Python's `KoonProxy.shutdown()`.
     #[napi]
     pub async fn shutdown(&self) {
-        RUNNING_PROXIES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|running| !Arc::ptr_eq(running, &self.server));
-        let server = self
-            .server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(server) = server {
-            server.shutdown();
-        }
+        self.handle.shutdown();
     }
 }
 

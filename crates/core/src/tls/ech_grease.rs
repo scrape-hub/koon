@@ -42,7 +42,8 @@ pub fn padded_inner_hello_len(
             continue;
         }
         match ext {
-            0x0000 => extensions += 4 + 2 + 1 + 2 + host.len(),
+            0x0000 if has_sni => extensions += 4 + 2 + 1 + 2 + host.len(),
+            0x0000 => {}
             0x002b => extensions += 4 + 1 + 2 + if config.grease { 2 } else { 0 },
             _ => compressed += 1,
         }
@@ -56,11 +57,7 @@ pub fn padded_inner_hello_len(
 
     let cipher_suites = cipher_suite_count(config, quic);
     let encoded = 2 + 32 + 1 + (2 + 2 * cipher_suites) + (1 + 1) + (2 + extensions);
-    let name_padding = if has_sni {
-        usize::from(padding.name_len).saturating_sub(host.len())
-    } else {
-        0
-    };
+    let name_padding = usize::from(padding.name_len).saturating_sub(host.len());
     let unpadded = encoded + name_padding;
     let padded = if padding.legacy {
         unpadded / 32 * 32 + 31

@@ -1,7 +1,9 @@
 use http::{Method, Uri};
 
 use super::fetch_metadata::{detect_mode, fetch_site, navigate_mode, serialized_origin};
-use super::util::{header_value, is_get_or_head, merge_caller_headers, page_url};
+use super::util::{
+    header_value, is_cors_preflight, is_get_or_head, merge_caller_headers, page_url,
+};
 use super::{Family, Mode, PageRequest};
 
 #[derive(Debug, Clone, Default)]
@@ -72,6 +74,9 @@ pub struct RequestContext {
     pub(super) origin_from_redirect: bool,
     pub(super) page_request: PageRequest,
     pub(crate) frame: Option<std::sync::Arc<Frame>>,
+    pub(super) initiator_origin: Option<super::fetch_metadata::Origin>,
+    pub(super) caller: Vec<(String, String)>,
+    pub(crate) preflight: bool,
 }
 
 impl RequestContext {
@@ -108,6 +113,7 @@ impl RequestContext {
         frame: Option<std::sync::Arc<Frame>>,
     ) -> Self {
         let caller = merge_caller_headers(client, request);
+        let preflight = is_cors_preflight(method, client, request);
         let caller_value = |name: &str| header_value(&caller, name);
         let mode = match (mode, caller_value("sec-fetch-mode")) {
             (Some(mode), _) => mode,
@@ -163,7 +169,16 @@ impl RequestContext {
             && !element_cors
             && own_origin.is_some();
         let initiator = request_origin.or_else(|| own_origin.clone());
-        let fetch_site = fetch_site(family, mode, uri, redirect_chain, initiator.as_deref());
+        let initiator_origin = initiator
+            .as_deref()
+            .and_then(super::fetch_metadata::Origin::parse);
+        let fetch_site = fetch_site(
+            family,
+            mode,
+            uri,
+            redirect_chain,
+            initiator.as_ref().map(|_| initiator_origin.as_ref()),
+        );
         Self {
             mode,
             initiator,
@@ -174,6 +189,9 @@ impl RequestContext {
             origin_from_redirect,
             page_request: PageRequest::Caller,
             frame,
+            caller,
+            preflight,
+            initiator_origin,
         }
     }
 
@@ -186,12 +204,8 @@ impl RequestContext {
         self.mode
     }
 
-    pub(crate) fn origin(
-        &self,
-        client: &[(String, String)],
-        request: &[(String, String)],
-    ) -> Option<String> {
-        header_value(&merge_caller_headers(client, request), "origin")
+    pub(crate) fn origin(&self) -> Option<String> {
+        header_value(&self.caller, "origin")
             .map(str::to_string)
             .or_else(|| self.own_origin.clone())
     }

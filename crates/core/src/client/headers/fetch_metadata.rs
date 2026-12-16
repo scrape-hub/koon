@@ -79,9 +79,12 @@ pub(crate) fn cookie_context(
         .as_ref()
         .is_none_or(|top| compute_fetch_site(uri, &top.to_string()) != "cross-site");
     let same_site = top_same_site
-        && context.initiator.as_deref().is_none_or(|initiator| {
+        && context.initiator.as_deref().is_none_or(|_| {
             if rules.same_site == SameSiteRules::Chromium {
-                compute_fetch_site(uri, initiator) != "cross-site"
+                context
+                    .initiator_origin
+                    .as_ref()
+                    .is_some_and(|origin| origin.relation(uri) != FetchSite::CrossSite)
             } else {
                 page.as_ref()
                     .and_then(|page| Some(same_site(page.host()?, uri.host()?)))
@@ -140,7 +143,7 @@ pub(super) fn fetch_site(
     mode: Mode,
     uri: &Uri,
     redirect_chain: &[Uri],
-    initiator: Option<&str>,
+    initiator: Option<Option<&Origin>>,
 ) -> Option<&'static str> {
     let initiator = initiator?;
     let chain = if family == Family::Safari && mode != Mode::Cors {
@@ -151,12 +154,9 @@ pub(super) fn fetch_site(
     chain
         .iter()
         .chain([uri])
-        .map(|url| compute_fetch_site(url, initiator))
-        .max_by_key(|site| {
-            ["same-origin", "same-site", "cross-site"]
-                .iter()
-                .position(|s| s == site)
-        })
+        .map(|url| initiator.map_or(FetchSite::CrossSite, |origin| origin.relation(url)))
+        .max()
+        .map(FetchSite::as_str)
 }
 
 pub(super) fn apply_mode(
@@ -207,12 +207,12 @@ pub(super) fn apply_mode(
     }
     if matches!(
         page_request,
-        PageRequest::ScriptNavigation | PageRequest::Reload
+        PageRequest::ScriptNavigation | PageRequest::Reload { .. }
     ) {
         remove(headers, "sec-fetch-user");
     }
-    if page_request == PageRequest::Reload {
-        apply_reload(headers, family);
+    if let PageRequest::Reload { bypass_cache } = page_request {
+        apply_reload(headers, family, bypass_cache);
     }
 }
 
@@ -228,12 +228,12 @@ fn apply_xhr(headers: &mut Vec<(String, String)>, family: Family, sync: bool) {
     }
 }
 
-fn apply_reload(headers: &mut Vec<(String, String)>, family: Family) {
+fn apply_reload(headers: &mut Vec<(String, String)>, family: Family, bypass_cache: bool) {
     match family {
         Family::Chromium | Family::Safari => {
             headers.push(("cache-control".into(), "max-age=0".into()))
         }
-        Family::Firefox => {
+        Family::Firefox if bypass_cache => {
             headers.push(("pragma".into(), "no-cache".into()));
             headers.push(("cache-control".into(), "no-cache".into()));
         }
@@ -300,28 +300,69 @@ pub(super) fn serialized_origin(uri: &Uri) -> String {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FetchSite {
+    SameOrigin,
+    SameSite,
+    CrossSite,
+}
+
+impl FetchSite {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::SameOrigin => "same-origin",
+            Self::SameSite => "same-site",
+            Self::CrossSite => "cross-site",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Origin {
+    scheme: String,
+    host: String,
+    port: u16,
+    site: String,
+}
+
+impl Origin {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        let uri = value.parse::<Uri>().ok()?;
+        let scheme = uri.scheme_str().unwrap_or("").to_string();
+        let host = uri.host().unwrap_or("").to_string();
+        let port = uri
+            .port_u16()
+            .unwrap_or(if scheme == "https" { 443 } else { 80 });
+        Some(Self {
+            site: crate::util::site(&host),
+            scheme,
+            host,
+            port,
+        })
+    }
+
+    pub(crate) fn relation(&self, request_url: &Uri) -> FetchSite {
+        let scheme = request_url.scheme_str().unwrap_or("");
+        let host = request_url.host().unwrap_or("");
+        let port = request_url
+            .port_u16()
+            .unwrap_or(if scheme == "https" { 443 } else { 80 });
+        if scheme != self.scheme {
+            return FetchSite::CrossSite;
+        }
+        if host == self.host && port == self.port {
+            return FetchSite::SameOrigin;
+        }
+        if host.eq_ignore_ascii_case(&self.host) || crate::util::site(host) == self.site {
+            FetchSite::SameSite
+        } else {
+            FetchSite::CrossSite
+        }
+    }
+}
+
 pub(super) fn compute_fetch_site(request_url: &Uri, origin_value: &str) -> &'static str {
-    let Ok(origin_uri) = origin_value.parse::<Uri>() else {
-        return "cross-site";
-    };
-
-    let req_scheme = request_url.scheme_str().unwrap_or("");
-    let req_host = request_url.host().unwrap_or("");
-    let req_port = request_url
-        .port_u16()
-        .unwrap_or(if req_scheme == "https" { 443 } else { 80 });
-
-    let origin_scheme = origin_uri.scheme_str().unwrap_or("");
-    let origin_host = origin_uri.host().unwrap_or("");
-    let origin_port = origin_uri
-        .port_u16()
-        .unwrap_or(if origin_scheme == "https" { 443 } else { 80 });
-
-    if req_scheme == origin_scheme && req_host == origin_host && req_port == origin_port {
-        return "same-origin";
-    }
-    if req_scheme == origin_scheme && same_site(req_host, origin_host) {
-        return "same-site";
-    }
-    "cross-site"
+    Origin::parse(origin_value)
+        .map_or(FetchSite::CrossSite, |origin| origin.relation(request_url))
+        .as_str()
 }

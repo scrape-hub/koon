@@ -135,15 +135,64 @@ pub(crate) async fn decompress_body_pooled(
     data: Vec<u8>,
     encoding: Option<String>,
     max: u64,
+    allowance: Option<Allowance>,
 ) -> Result<Vec<u8>, Error> {
     if data.len() > BLOCKING_DECODE && encoding.is_some() {
-        tokio::task::spawn_blocking(move || decompress_body(data, encoding.as_deref(), max))
-            .await
-            .map_err(|e| Error::Io(std::io::Error::other(e)))
-            .and_then(|decoded| decoded)
+        tokio::task::spawn_blocking(move || {
+            decompress_body_with(data, encoding.as_deref(), max, allowance)
+        })
+        .await
+        .map_err(|e| Error::Io(std::io::Error::other(e)))
+        .and_then(|decoded| decoded)
     } else {
-        decompress_body(data, encoding.as_deref(), max)
+        decompress_body_with(data, encoding.as_deref(), max, allowance)
     }
+}
+
+const GZIP_RATIO: usize = 1032;
+const ZSTD_RATIO: usize = 32768;
+
+const MAX_ANNOUNCED: usize = 1 << 30;
+
+pub(crate) fn decoded_len_hint(raw: &[u8], encoding: Option<&str>) -> Option<usize> {
+    let (size, ratio) = match encoding?.trim().to_ascii_lowercase().as_str() {
+        "gzip" | "x-gzip" if raw.len() >= 18 && raw.starts_with(&[0x1f, 0x8b]) => (
+            u32::from_le_bytes(raw[raw.len() - 4..].try_into().ok()?) as usize,
+            GZIP_RATIO,
+        ),
+        "zstd" => (
+            usize::try_from(
+                zstd::zstd_safe::get_frame_content_size(raw)
+                    .ok()
+                    .flatten()?,
+            )
+            .ok()?,
+            ZSTD_RATIO,
+        ),
+        _ => return None,
+    };
+    (size > 0 && size <= MAX_ANNOUNCED && size / ratio <= raw.len()).then_some(size)
+}
+
+pub(crate) fn decode_into(raw: &[u8], encoding: &str, out: &mut [u8]) -> Result<(), Error> {
+    use std::io::Read;
+    let mut reader: Box<dyn Read + '_> = match encoding.trim().to_ascii_lowercase().as_str() {
+        "gzip" | "x-gzip" => Box::new(flate2::read::MultiGzDecoder::new(raw)),
+        "zstd" => Box::new(zstd::Decoder::new(raw).map_err(Error::Io)?),
+        _ => {
+            return Err(Error::Io(std::io::Error::other(
+                "a coding with no known size",
+            )));
+        }
+    };
+    reader.read_exact(out).map_err(Error::Io)?;
+    let mut more = [0u8; 1];
+    if reader.read(&mut more).map_err(Error::Io)? != 0 {
+        return Err(Error::Io(std::io::Error::other(
+            "the body decodes to more than its announced size",
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn decompress_body(
@@ -151,7 +200,19 @@ pub(crate) fn decompress_body(
     encoding: Option<&str>,
     max: u64,
 ) -> Result<Vec<u8>, Error> {
-    let Some(mut decoder) = encoding.and_then(ContentDecoder::new).map(|d| d.limit(max)) else {
+    decompress_body_with(data, encoding, max, None)
+}
+
+pub(crate) fn decompress_body_with(
+    data: Vec<u8>,
+    encoding: Option<&str>,
+    max: u64,
+    allowance: Option<Allowance>,
+) -> Result<Vec<u8>, Error> {
+    let Some(mut decoder) = encoding
+        .and_then(ContentDecoder::new)
+        .map(|d| d.limit(max).allowance(allowance))
+    else {
         return Ok(data);
     };
     let mut body = decoder.decode(&data)?;
@@ -207,10 +268,7 @@ impl ContentDecoder {
     /// A decoder for the Content-Encoding in `headers` (see [`new`](Self::new)).
     #[must_use]
     pub fn for_headers(headers: &[(String, String)]) -> Option<Self> {
-        headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
-            .and_then(|(_, value)| Self::new(value))
+        crate::client::headers::header_value(headers, "content-encoding").and_then(Self::new)
     }
 
     /// Caps the total decoded size at `max` bytes across every [`decode`](Self::decode) and
@@ -222,6 +280,13 @@ impl ContentDecoder {
         self.max = max;
         for stage in &mut self.stages {
             stage.set_limit(max);
+        }
+        self
+    }
+
+    fn allowance(mut self, allowance: Option<Allowance>) -> Self {
+        if let (Some(allowance), Some(last)) = (allowance, self.stages.last_mut()) {
+            last.set_allowance(allowance);
         }
         self
     }
@@ -269,10 +334,16 @@ impl ContentDecoder {
     }
 }
 
+pub(crate) struct Allowance {
+    pub(crate) budget: std::sync::Arc<super::page_limits::Budget>,
+    pub(crate) credit: u64,
+}
+
 struct Capped {
     buf: Vec<u8>,
     written: u64,
     max: u64,
+    allowance: Option<Allowance>,
     exceeded: bool,
 }
 
@@ -282,6 +353,7 @@ impl Capped {
             buf: Vec::new(),
             written: 0,
             max,
+            allowance: None,
             exceeded: false,
         }
     }
@@ -307,6 +379,14 @@ impl std::io::Write for Capped {
             self.exceeded = true;
             return Err(std::io::Error::other("decoding limit reached"));
         }
+        if let Some(allowance) = &mut self.allowance {
+            let free = (data.len() as u64).min(allowance.credit);
+            if !allowance.budget.take(data.len() as u64 - free) {
+                self.exceeded = true;
+                return Err(std::io::Error::other("the budget is spent"));
+            }
+            allowance.credit -= free;
+        }
         self.written = written;
         self.buf.extend_from_slice(data);
         Ok(data.len())
@@ -320,7 +400,7 @@ impl std::io::Write for Capped {
 enum Stage {
     Gzip(flate2::write::MultiGzDecoder<Capped>),
     Deflate(Deflate),
-    Brotli(Box<brotli::DecompressorWriter<Capped>>),
+    Brotli(Box<brotli_decompressor::DecompressorWriter<Capped>>),
     Zstd(Box<zstd::stream::zio::Writer<Capped, zstd::stream::raw::Decoder<'static>>>),
 }
 
@@ -329,8 +409,10 @@ impl Stage {
         let sink = Capped::new(u64::MAX);
         Some(match coding {
             "gzip" | "x-gzip" => Self::Gzip(flate2::write::MultiGzDecoder::new(sink)),
-            "deflate" => Self::Deflate(Deflate::Undecided(Vec::new(), u64::MAX)),
-            "br" => Self::Brotli(Box::new(brotli::DecompressorWriter::new(sink, 8192))),
+            "deflate" => Self::Deflate(Deflate::Undecided(Vec::new(), u64::MAX, None)),
+            "br" => Self::Brotli(Box::new(brotli_decompressor::DecompressorWriter::new(
+                sink, 8192,
+            ))),
             "zstd" => Self::Zstd(Box::new(zstd::stream::zio::Writer::new(
                 sink,
                 zstd::stream::raw::Decoder::new().ok()?,
@@ -349,10 +431,18 @@ impl Stage {
     }
 
     fn set_limit(&mut self, max: u64) {
-        if let Self::Deflate(Deflate::Undecided(_, limit)) = self {
+        if let Self::Deflate(Deflate::Undecided(_, limit, _)) = self {
             *limit = max;
         } else if let Some(sink) = self.sink() {
             sink.max = max;
+        }
+    }
+
+    fn set_allowance(&mut self, allowance: Allowance) {
+        if let Self::Deflate(Deflate::Undecided(_, _, waiting)) = self {
+            *waiting = Some(allowance);
+        } else if let Some(sink) = self.sink() {
+            sink.allowance = Some(allowance);
         }
     }
 
@@ -420,7 +510,7 @@ fn feed(decoder: &mut impl std::io::Write, mut data: &[u8]) -> std::io::Result<(
 }
 
 enum Deflate {
-    Undecided(Vec<u8>, u64),
+    Undecided(Vec<u8>, u64, Option<Allowance>),
     Zlib(flate2::write::ZlibDecoder<Capped>),
     Raw(flate2::write::DeflateDecoder<Capped>),
 }
@@ -437,13 +527,14 @@ impl Deflate {
     fn decode(&mut self, data: &[u8]) -> std::io::Result<Vec<u8>> {
         use std::io::Write;
         match self {
-            Self::Undecided(head, max) => {
+            Self::Undecided(head, max, allowance) => {
                 head.extend_from_slice(data);
                 if head.len() < 2 {
                     return Ok(Vec::new());
                 }
                 let head = std::mem::take(head);
-                let sink = Capped::new(*max);
+                let mut sink = Capped::new(*max);
+                sink.allowance = allowance.take();
                 let (cmf, flg) = (u16::from(head[0]), u16::from(head[1]));
                 *self = if cmf & 0x0f == 8 && ((cmf << 8) | flg) % 31 == 0 {
                     Self::Zlib(flate2::write::ZlibDecoder::new(sink))
@@ -469,9 +560,11 @@ impl Deflate {
 
     fn finish(&mut self) -> std::io::Result<Vec<u8>> {
         match self {
-            Self::Undecided(head, max) => {
+            Self::Undecided(head, max, allowance) => {
                 let head = std::mem::take(head);
-                *self = Self::Raw(flate2::write::DeflateDecoder::new(Capped::new(*max)));
+                let mut sink = Capped::new(*max);
+                sink.allowance = allowance.take();
+                *self = Self::Raw(flate2::write::DeflateDecoder::new(sink));
                 let mut out = self.decode(&head)?;
                 out.extend(self.finish()?);
                 Ok(out)

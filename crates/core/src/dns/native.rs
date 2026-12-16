@@ -1,16 +1,14 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use hickory_proto::op::{Message, MessageType, ResponseCode};
-use hickory_proto::rr::RecordType;
-use hickory_proto::serialize::binary::BinDecodable;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::OnceCell;
 
 use super::HttpsRecord;
 use super::cache::HttpsRecordCache;
-use super::resolver::{build_dns_wire, ensure_fqdn, parse_https_answers};
+use super::resolver::ensure_fqdn;
+use super::wire::{RecordType, Response, build_query, parse_response};
 use crate::Error;
 
 const QUERY_TIMEOUT: Duration = Duration::from_millis(250);
@@ -78,11 +76,11 @@ impl NativeHttpsResolver {
         };
 
         let fqdn = ensure_fqdn(hostname);
-        let wire = build_dns_wire(&fqdn, RecordType::HTTPS)?;
+        let wire = build_query(&fqdn, RecordType::Https)?;
         let msg = tokio::time::timeout(QUERY_TIMEOUT, query_udp(server, &wire))
             .await
             .map_err(|_| Error::Dns(format!("no DNS answer from {server} in time"), None))??;
-        let msg = if msg.truncated() {
+        let msg = if msg.truncated {
             tokio::time::timeout(TCP_QUERY_TIMEOUT, query_tcp(server, &wire))
                 .await
                 .ok()
@@ -91,10 +89,10 @@ impl NativeHttpsResolver {
         } else {
             msg
         };
-        match msg.response_code() {
-            ResponseCode::NoError | ResponseCode::NXDomain => Ok(parse_https_answers(&msg)),
-            code => Err(Error::Dns(
-                format!("{server} answered {hostname} with {code}"),
+        match msg.rcode {
+            0 | 3 => Ok(msg.https),
+            _ => Err(Error::Dns(
+                format!("{server} answered {hostname} with {}", msg.rcode_name()),
                 None,
             )),
         }
@@ -104,26 +102,23 @@ impl NativeHttpsResolver {
         *self
             .nameserver
             .get_or_init(|| async {
-                tokio::task::spawn_blocking(|| {
-                    let (config, _opts) = hickory_resolver::system_conf::read_system_conf().ok()?;
-                    config.name_servers().first().map(|ns| ns.socket_addr)
-                })
-                .await
-                .ok()
-                .flatten()
+                tokio::task::spawn_blocking(super::system::nameserver)
+                    .await
+                    .ok()
+                    .flatten()
             })
             .await
     }
 }
 
-fn validate_response(msg: &Message, wire: &[u8]) -> Result<(), Error> {
+fn validate_response(msg: &Response, wire: &[u8]) -> Result<(), Error> {
     let expected_id = u16::from_be_bytes([wire[0], wire[1]]);
-    if msg.id() != expected_id || msg.message_type() != MessageType::Response {
+    if msg.id != expected_id || !msg.is_response {
         return Err(Error::Dns(
             format!(
-                "DNS response id/type mismatch (expected id {expected_id}, got {} {:?})",
-                msg.id(),
-                msg.message_type()
+                "DNS response id/type mismatch (expected id {expected_id}, got {} {})",
+                msg.id,
+                if msg.is_response { "Response" } else { "Query" }
             ),
             None,
         ));
@@ -131,7 +126,7 @@ fn validate_response(msg: &Message, wire: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-async fn query_udp(server: SocketAddr, wire: &[u8]) -> Result<hickory_proto::op::Message, Error> {
+async fn query_udp(server: SocketAddr, wire: &[u8]) -> Result<Response, Error> {
     let bind_addr = if server.is_ipv6() {
         "[::]:0"
     } else {
@@ -154,15 +149,12 @@ async fn query_udp(server: SocketAddr, wire: &[u8]) -> Result<hickory_proto::op:
         let message = format!("receiving DNS response from {server}: {e}");
         Error::Dns(message, crate::error::boxed(e))
     })?;
-    let msg = hickory_proto::op::Message::from_bytes(&buf[..n]).map_err(|e| {
-        let message = format!("parsing DNS response from {server}: {e}");
-        Error::Dns(message, crate::error::boxed(e))
-    })?;
+    let msg = parse_response(&buf[..n])?;
     validate_response(&msg, wire)?;
     Ok(msg)
 }
 
-async fn query_tcp(server: SocketAddr, wire: &[u8]) -> Result<Message, Error> {
+async fn query_tcp(server: SocketAddr, wire: &[u8]) -> Result<Response, Error> {
     let mut stream = TcpStream::connect(server).await.map_err(|e| {
         let message = format!("connecting TCP socket to {server}: {e}");
         Error::Dns(message, crate::error::boxed(e))
@@ -192,10 +184,7 @@ async fn query_tcp(server: SocketAddr, wire: &[u8]) -> Result<Message, Error> {
         let message = format!("receiving DNS response from {server}: {e}");
         Error::Dns(message, crate::error::boxed(e))
     })?;
-    let msg = Message::from_bytes(&body).map_err(|e| {
-        let message = format!("parsing DNS response from {server}: {e}");
-        Error::Dns(message, crate::error::boxed(e))
-    })?;
+    let msg = parse_response(&body)?;
     validate_response(&msg, wire)?;
     Ok(msg)
 }

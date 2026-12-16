@@ -9,6 +9,7 @@ pub(super) fn safari_quic(quic: Quic, ios: bool) -> QuicConfig {
         stack: QuicStack::Apple,
         quic_v2: false,
         reset_stream_at: false,
+        priority_update: false,
         tls: None,
         max_idle_timeout_ms: quic.idle_timeout_ms,
         max_udp_payload_size: None,

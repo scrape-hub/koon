@@ -5,7 +5,8 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
-use super::{BrowserProfile, FIREFOX_WEIGHTED_ACCEPT_LANGUAGE_VERSION};
+use super::BrowserProfile;
+use super::releases::FIREFOX_SINCE_WEIGHTED_ACCEPT_LANGUAGE;
 use tables::{CHROMIUM, CHROMIUM_ANDROID_EXTRA, EDGE, FIREFOX, OPERA};
 
 /// How a browser derives its Accept-Language header from the user's language, the BCP 47 tag
@@ -35,8 +36,12 @@ pub enum LanguageSource {
     },
     /// The language, its base language, then `en-us` and `en` (Opera for Android).
     OperaAndroid,
-    /// The language, its base language, then `en-US` and `en`, unweighted (Samsung Internet).
+    /// The language, its base language, then `en-US` and `en`, unweighted (Samsung Internet up to
+    /// 30).
     Samsung,
+    /// The device languages merged into that list as Chromium on Android does (Samsung Browser from
+    /// 31).
+    SamsungDevice,
 }
 
 /// The UI locales a Chromium browser ships, each with its built-in list (`IDS_ACCEPT_LANGUAGES`).
@@ -168,21 +173,17 @@ impl LanguageSource {
                 }
                 expand_language_list(&languages)
             }
-            Self::Samsung if first.eq_ignore_ascii_case("en-US") => split("en-US,en"),
-            Self::Samsung => {
-                let mut languages = vec![first.to_string()];
-                if let Some((base, _)) = first.split_once('-') {
-                    languages.push(base.to_string());
-                }
-                languages.extend(["en-US".to_string(), "en".to_string()]);
-                languages
-            }
+            Self::Samsung => samsung_list(first),
+            Self::SamsungDevice => expand_language_list(&prepend_to_accept_languages(
+                user,
+                &samsung_list(first).join(","),
+            )),
         }
     }
 
     fn weights(self) -> Weights {
         match self {
-            Self::Firefox { version } if version < FIREFOX_WEIGHTED_ACCEPT_LANGUAGE_VERSION => {
+            Self::Firefox { version } if version < FIREFOX_SINCE_WEIGHTED_ACCEPT_LANGUAGE => {
                 Weights::EvenSplit
             }
             Self::Samsung => Weights::None,
@@ -292,6 +293,18 @@ fn apple_languages(tag: &Tag, ios: bool) -> Vec<String> {
             None => vec![language.to_string(), "en-US".into(), "en".into()],
         },
     }
+}
+
+fn samsung_list(first: &str) -> Vec<String> {
+    if first.eq_ignore_ascii_case("en-US") {
+        return split("en-US,en");
+    }
+    let mut languages = vec![first.to_string()];
+    if let Some((base, _)) = first.split_once('-') {
+        languages.push(base.to_string());
+    }
+    languages.extend(["en-US".to_string(), "en".to_string()]);
+    languages
 }
 
 fn prepend_to_accept_languages(device: &[&str], list: &str) -> Vec<String> {

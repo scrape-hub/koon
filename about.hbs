@@ -20,7 +20,7 @@ Not covered by the crates' declared licenses (see
 
 - BoringSSL, compiled from source by btls-sys: Apache License 2.0
 - Chrome Root Store, embedded in koon-core: BSD 3-Clause License
-- Public Suffix List, compiled into psl: Mozilla Public License 2.0
+- Public Suffix List, embedded in koon-core: Mozilla Public License 2.0
 
 ## Crates
 
@@ -358,20 +358,16 @@ license, from `LICENSE` in that source tree:
 
 ### Public Suffix List
 
-{{#each crates}}
-{{#if (eq package.name "psl")}}
-psl {{{package.version}}} compiles the
-[Public Suffix List](https://publicsuffix.org), maintained by Mozilla and its
-contributors, into the binary; koon uses it to validate cookie domains. The
-list is subject to the terms of the Mozilla Public License, v. 2.0.
+koon-core embeds the rules of the [Public Suffix List](https://publicsuffix.org),
+maintained by Mozilla and its contributors; koon uses them to validate cookie
+domains. The list is subject to the terms of the Mozilla Public License, v. 2.0.
 
 The Source Code Form of the list is available at
-<https://publicsuffix.org/list/public_suffix_list.dat>. The copy compiled into
-this release is `data/rules.txt` of psl {{{package.version}}}:
-<https://docs.rs/crate/psl/{{{package.version}}}/source/data/rules.txt>.
+<https://publicsuffix.org/list/public_suffix_list.dat>. The copy embedded in
+this release is `crates/core/data/public_suffix_rules.txt` of koon's source,
+taken from `data/rules.txt` of psl 2.1.216:
+<https://docs.rs/crate/psl/2.1.216/source/data/rules.txt>.
 
-{{/if}}
-{{/each}}
 Mozilla Public License 2.0, from <https://www.mozilla.org/media/MPL/2.0/index.txt>:
 
 ````text

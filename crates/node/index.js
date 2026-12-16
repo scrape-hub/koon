@@ -185,7 +185,7 @@ for (const nativeClass of [
   const mapArgs = nativeClass === native.Koon ? (name, args) => args.map(prepareOptions) : (name, args) => args;
   for (const name of Object.getOwnPropertyNames(proto)) {
     const { value } = Object.getOwnPropertyDescriptor(proto, name);
-    if (name === 'constructor' || typeof value !== 'function') continue;
+    if (name === 'constructor' || name.startsWith('_try') || typeof value !== 'function') continue;
     proto[name] = {
       [name](...args) {
         return callWithErrorCode(value, this, mapArgs(name, args));
@@ -193,6 +193,26 @@ for (const nativeClass of [
     }[name];
   }
 }
+
+const PENDING = undefined;
+
+function readFirst(proto, name, tryName) {
+  const asynchronous = proto[name];
+  const attempt = proto[tryName];
+  proto[name] = {
+    [name]() {
+      let result;
+      try {
+        result = attempt.call(this);
+      } catch (err) {
+        return Promise.reject(settleError(err));
+      }
+      return result === PENDING ? asynchronous.call(this) : Promise.resolve(result);
+    },
+  }[name];
+}
+readFirst(native.KoonStreamingResponse.prototype, 'nextChunk', '_tryNextChunk');
+readFirst(native.KoonWebSocket.prototype, 'receive', '_tryReceive');
 
 function takeSignal(options) {
   if (options === null || typeof options !== 'object' || !('signal' in options)) {
@@ -268,11 +288,28 @@ function abortBodyOnSignal(response, signal) {
   signal.addEventListener('abort', onAbort, { once: true });
 }
 
-async function sendRequest(options, start, streaming) {
-  const { signal, rest } = takeSignal(options);
-  if (signal && signal.aborted) throw signal.reason;
+function sendRequest(options, start, streaming, send) {
+  let taken;
+  try {
+    taken = takeSignal(options);
+  } catch (err) {
+    return Promise.reject(err);
+  }
+  const { signal, rest } = taken;
+  if (!signal) {
+    try {
+      return send(rest);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+  }
+  return sendWithSignal(signal, rest, start, streaming);
+}
+
+async function sendWithSignal(signal, rest, start, streaming) {
+  if (signal.aborted) throw signal.reason;
   const response = await start(rest).response(signal);
-  if (streaming && signal) abortBodyOnSignal(response, signal);
+  if (streaming) abortBodyOnSignal(response, signal);
   return response;
 }
 
@@ -302,15 +339,30 @@ class Koon extends native.Koon {
   }
 
   request(method, url, body, options) {
-    return sendRequest(options, (rest) => this._start(method, url, body, rest), false);
+    return sendRequest(
+      options,
+      (rest) => this._start(method, url, body, rest),
+      false,
+      (rest) => this._request(method, url, body, rest),
+    );
   }
 
   postMultipart(url, fields, options) {
-    return sendRequest(options, (rest) => this._startMultipart(url, fields, rest), false);
+    return sendRequest(
+      options,
+      (rest) => this._startMultipart(url, fields, rest),
+      false,
+      (rest) => this._requestMultipart(url, fields, rest),
+    );
   }
 
   requestStreaming(method, url, body, options) {
-    return sendRequest(options, (rest) => this._startStreaming(method, url, body, rest), true);
+    return sendRequest(
+      options,
+      (rest) => this._startStreaming(method, url, body, rest),
+      true,
+      (rest) => this._requestStreaming(method, url, body, rest),
+    );
   }
 
   get(url, options) {

@@ -3,6 +3,63 @@ use super::headers::header_value;
 const SCAN_BYTES: usize = 400_000;
 const SMALL_PAGE: usize = 50_000;
 
+const CF_CHL_OPT: u32 = 0;
+const CAPTCHA_DELIVERY: u32 = 1;
+const PX_CAPTCHA: u32 = 2;
+const ACCESS_DENIED: u32 = 3;
+const SEC_IF_CPT: u32 = 4;
+const BM_VERIFY: u32 = 5;
+const SEC_VERIFY: u32 = 6;
+const SEC_CP_CHALLENGE: u32 = 7;
+const AWSWAF: u32 = 8;
+const CHALLENGE_JS: u32 = 9;
+const INCAPSULA_INCIDENT: u32 = 10;
+const INCAPSULA_RESOURCE: u32 = 11;
+const KPSDK: u32 = 12;
+const IPS_JS: u32 = 13;
+const BLN_STORE: u32 = 14;
+const UNUSUAL_TRAFFIC: u32 = 15;
+const ENABLE_JS: u32 = 16;
+const VALIDATE_CAPTCHA: u32 = 17;
+const AUTOMATED_ACCESS: u32 = 18;
+const ABUSE_COMPONENT: u32 = 19;
+const FRIENDLY_GUARD: u32 = 20;
+const SHOPIFY_CHALLENGE: u32 = 21;
+const SCRIPT: u32 = 22;
+const FORM_HIDDEN: u32 = 23;
+const HIGH_DEMAND: u32 = 24;
+const REQUEST_FATE: u32 = 25;
+const TITLE: u32 = 26;
+const MARKERS: [&str; 27] = [
+    "cf_chl_opt",
+    "captcha-delivery.com",
+    "px-captcha",
+    "access to this page has been denied",
+    "sec-if-cpt",
+    "bm-verify",
+    "/_sec/verify",
+    "/_sec/cp_challenge",
+    "awswaf",
+    "challenge.js",
+    "incapsula incident",
+    "_incapsula_resource?cwudnsai",
+    "kpsdk",
+    "ips.js",
+    "__blnchallengestore",
+    "unusual traffic from your computer",
+    "/httpservice/retry/enablejs",
+    "/errors/validatecaptcha",
+    "to discuss automated access",
+    "<abuse-component",
+    "/__friendly-guard/v1/continue",
+    "__shopify_challenge",
+    "<script",
+    "<form hidden",
+    "experiencing high demand",
+    "\"request_fate\":\"challengejs\"",
+    "<title",
+];
+
 const BLOCK_TITLES: &[&str] = &[
     "just a moment...",
     "access denied",
@@ -86,67 +143,71 @@ pub fn blocked_by(
             .map(|_| "datadome");
     }
 
-    let mut b = scanned.to_vec();
-    b.make_ascii_lowercase();
     let size = body.len();
-    let title = title(&b);
-    let has = |s: &str| memchr::memmem::find(&b, s.as_bytes()).is_some();
+    let (found, title_at) = scan_markers(scanned);
+    let title = title(scanned, title_at);
+    let has = |marker: u32| found & (1 << marker) != 0;
 
-    if has("cf_chl_opt") || title == "attention required! | cloudflare" {
+    if has(CF_CHL_OPT) || title == "attention required! | cloudflare" {
         return Some("cloudflare");
     }
-    if size < 60_000 && has("captcha-delivery.com") {
+    if cloudflare_precursor(status, scanned) {
+        return Some("cloudflare");
+    }
+    if size < 60_000 && has(CAPTCHA_DELIVERY) {
         return Some("datadome");
     }
-    if size < SMALL_PAGE && (has("px-captcha") || has("access to this page has been denied")) {
+    if size < SMALL_PAGE && (has(PX_CAPTCHA) || has(ACCESS_DENIED)) {
         return Some("perimeterx");
     }
-    if has("sec-if-cpt") || (has("bm-verify") && has("/_sec/verify")) || has("/_sec/cp_challenge") {
+    if has(SEC_IF_CPT) || (has(BM_VERIFY) && has(SEC_VERIFY)) || has(SEC_CP_CHALLENGE) {
         return Some("akamai");
     }
-    if status >= 400 && size < SMALL_PAGE && loads_sbsd_script(&String::from_utf8_lossy(&b)) {
+    if status >= 400
+        && size < SMALL_PAGE
+        && loads_sbsd_script(&String::from_utf8_lossy(&scanned.to_ascii_lowercase()))
+    {
         return Some("akamai");
     }
-    if status == 202 && (has("awswaf") || has("challenge.js")) {
+    if status == 202 && (has(AWSWAF) || has(CHALLENGE_JS)) {
         return Some("aws-waf");
     }
     if title.contains("pardon our interruption")
-        || has("incapsula incident")
-        || has("_incapsula_resource?cwudnsai")
+        || has(INCAPSULA_INCIDENT)
+        || has(INCAPSULA_RESOURCE)
     {
         return Some("imperva");
     }
-    if status == 429 && (has("kpsdk") || has("ips.js")) {
+    if status == 429 && (has(KPSDK) || has(IPS_JS)) {
         return Some("kasada");
     }
-    if has("\"request_fate\":\"challengejs\"") || (size < SMALL_PAGE && has("__blnchallengestore"))
-    {
+    if has(REQUEST_FATE) || (size < SMALL_PAGE && has(BLN_STORE)) {
         return Some("baleen");
     }
-    if (size < SMALL_PAGE && has("unusual traffic from your computer"))
-        || has("/httpservice/retry/enablejs")
-    {
+    if (size < SMALL_PAGE && has(UNUSUAL_TRAFFIC)) || has(ENABLE_JS) {
         return Some("google");
     }
-    if has("/errors/validatecaptcha") || has("to discuss automated access") {
+    if has(VALIDATE_CAPTCHA) || has(AUTOMATED_ACCESS) {
         return Some("amazon");
     }
-    if size < SMALL_PAGE && has("<abuse-component") {
+    if size < SMALL_PAGE && has(ABUSE_COMPONENT) {
         return Some("javascript");
     }
-    if has("/__friendly-guard/v1/continue") {
+    if has(FRIENDLY_GUARD) {
         return Some("javascript");
     }
-    if status >= 400 && size < SMALL_PAGE && has("__shopify_challenge") && has("<script") {
+    if status >= 400 && size < SMALL_PAGE && has(SHOPIFY_CHALLENGE) && has(SCRIPT) {
         return Some("javascript");
     }
-    if (size < 20_000 && has("<form hidden") && has("<script"))
-        || (size < 10_000 && title.is_empty() && memchr::memmem::find_iter(&b, b"_0x").count() > 20)
-        || (status == 202 && html && size < 5_000 && has("<script"))
+    if (size < 20_000 && has(FORM_HIDDEN) && has(SCRIPT))
+        || (size < 10_000
+            && title.is_empty()
+            && memchr::memmem::find_iter(&scanned.to_ascii_lowercase(), b"_0x").count() > 20)
+        || (status == 202 && html && size < 5_000 && has(SCRIPT))
     {
         return Some("javascript");
     }
-    if (size < 30_000 && has("experiencing high demand"))
+    if (size < 30_000 && has(HIGH_DEMAND))
         || (path.contains("captcha") && html && size < SMALL_PAGE)
         || BLOCK_TITLES.contains(&title.as_str())
         || title.contains("prove your humanity")
@@ -189,18 +250,45 @@ fn is_text(content_type: Option<&str>, body: &[u8]) -> bool {
     }
 }
 
-fn title(lowercase_html: &[u8]) -> String {
-    let Some(start) = memchr::memmem::find(lowercase_html, b"<title") else {
+fn title(html: &[u8], at: Option<usize>) -> String {
+    let Some(at) = at else {
         return String::new();
     };
-    let rest = &lowercase_html[start..];
+    let rest = &html[at..];
     let Some(open) = memchr::memchr(b'>', rest) else {
         return String::new();
     };
     let inner = &rest[open + 1..];
-    let end = memchr::memmem::find(inner, b"</title>").unwrap_or(inner.len());
-    String::from_utf8_lossy(&inner[..end])
+    let end = memchr::memchr_iter(b'<', inner)
+        .find(|&i| inner[i..].len() >= 8 && inner[i..i + 8].eq_ignore_ascii_case(b"</title>"))
+        .unwrap_or(inner.len());
+    String::from_utf8_lossy(&inner[..end].to_ascii_lowercase())
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn scan_markers(page: &[u8]) -> (u64, Option<usize>) {
+    static AUTOMATON: std::sync::LazyLock<aho_corasick::AhoCorasick> =
+        std::sync::LazyLock::new(|| {
+            aho_corasick::AhoCorasick::builder()
+                .ascii_case_insensitive(true)
+                .build(MARKERS)
+                .expect("the markers form an automaton")
+        });
+    let mut found = 0;
+    let mut title_at = None;
+    for hit in AUTOMATON.find_overlapping_iter(page) {
+        let marker = hit.pattern().as_u32();
+        found |= 1 << marker;
+        if marker == TITLE && title_at.is_none() {
+            title_at = Some(hit.start());
+        }
+    }
+    (found, title_at)
+}
+
+pub(super) fn cloudflare_precursor(status: u16, body: &[u8]) -> bool {
+    status >= 400
+        && memchr::memmem::find(body, b"/cdn-cgi/challenge-platform/scripts/precursor/").is_some()
 }

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -7,8 +6,9 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use btls::ssl::SslConnector;
-use bytes::{Buf, Bytes, BytesMut};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use btls::x509::X509VerifyError;
+use bytes::{Buf, Bytes};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio_btls::SslStream;
 
@@ -17,6 +17,7 @@ use crate::error::Error;
 use crate::proxy::{ProxyConfig, ProxyKind};
 use crate::tls::session_cache::session_key;
 use crate::tls::{SessionCache, TlsConfig, TlsConnector};
+use crate::util::GrowingLru;
 
 pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
@@ -48,13 +49,20 @@ const HOST_CACHE_TTL: Duration = Duration::from_secs(60);
 
 const HOST_CACHE_SIZE: usize = 1000;
 
-#[derive(Default)]
 pub(super) struct HostCache {
-    entries: HashMap<(String, bool), (Vec<IpAddr>, Instant)>,
+    entries: GrowingLru<(String, bool), (Vec<IpAddr>, Instant)>,
+}
+
+impl Default for HostCache {
+    fn default() -> Self {
+        Self {
+            entries: GrowingLru::new(HOST_CACHE_SIZE),
+        }
+    }
 }
 
 impl HostCache {
-    fn get(&self, host: &str, doh: bool) -> Option<Vec<IpAddr>> {
+    fn get(&mut self, host: &str, doh: bool) -> Option<Vec<IpAddr>> {
         self.entries
             .get(&(host.to_string(), doh))
             .filter(|(_, expires)| *expires > Instant::now())
@@ -62,12 +70,10 @@ impl HostCache {
     }
 
     fn insert(&mut self, host: &str, doh: bool, addrs: Vec<IpAddr>) {
-        let key = (host.to_string(), doh);
-        if !self.entries.contains_key(&key) {
-            super::alt_svc::make_room(&mut self.entries, HOST_CACHE_SIZE, |(_, expires)| *expires);
-        }
-        self.entries
-            .insert(key, (addrs, Instant::now() + HOST_CACHE_TTL));
+        self.entries.put(
+            (host.to_string(), doh),
+            (addrs, Instant::now() + HOST_CACHE_TTL),
+        );
     }
 }
 
@@ -122,37 +128,18 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
 }
 
 impl super::Client {
-    async fn lookup(&self, host: &str, use_doh: bool) -> Result<Vec<IpAddr>, Error> {
-        let doh = self.doh_resolver.as_ref().filter(|_| use_doh);
-
-        if let Some(addrs) = crate::util::lock_recover(&self.host_cache).get(host, doh.is_some()) {
-            return Ok(addrs);
-        }
-        let addrs: Vec<IpAddr> = match doh {
-            Some(resolver) => resolver.resolve(host).await?,
-            None => tokio::net::lookup_host((host, 0))
-                .await
-                .map_err(|e| Error::Dns(format!("resolving {host}: {e}"), crate::error::boxed(e)))?
-                .map(|addr| addr.ip())
-                .collect(),
-        };
-        if !addrs.is_empty() {
-            crate::util::lock_recover(&self.host_cache).insert(host, doh.is_some(), addrs.clone());
-        }
-        Ok(addrs)
-    }
-
     pub(super) async fn prefetch_addresses(&self, host: &str, port: u16) {
         if self.resolve_override(host, port).is_none()
             && strip_brackets(host).parse::<IpAddr>().is_err()
         {
-            let _ = self.lookup(host, true).await;
+            let _ = self.connector.lookup(host, true).await;
         }
     }
 
     fn resolve_override(&self, host: &str, port: u16) -> Option<Vec<IpAddr>> {
         let bare = strip_brackets(host);
-        self.resolve_overrides
+        self.config
+            .resolve_overrides
             .get(&(bare.to_ascii_lowercase(), port))
             .cloned()
     }
@@ -164,17 +151,17 @@ impl super::Client {
             (None, Ok(ip)) => vec![ip],
             (None, Err(_)) => match self.hinted_addresses(host, port).await {
                 Some(hints) => hints,
-                None => self.lookup(host, true).await?,
+                None => self.connector.lookup(host, true).await?,
             },
         };
 
         let wanted = |ip: &IpAddr| {
-            let family_ok = match self.ip_version {
+            let family_ok = match self.config.ip_version {
                 Some(IpVersion::V4) => ip.is_ipv4(),
                 Some(IpVersion::V6) => ip.is_ipv6(),
                 None => true,
             };
-            let local_ok = match self.local_address {
+            let local_ok = match self.config.local_address {
                 Some(local) => local.is_ipv4() == ip.is_ipv4(),
                 None => true,
             };
@@ -200,7 +187,7 @@ impl super::Client {
         } else {
             TcpSocket::new_v6()?
         };
-        if let Some(local) = self.local_address {
+        if let Some(local) = self.config.local_address {
             socket.bind(SocketAddr::new(local, 0))?;
         }
         let stream = socket.connect(addr).await?;
@@ -307,20 +294,23 @@ impl super::Client {
         ) {
             (Some(ips), _) => ips,
             (None, Ok(ip)) => vec![ip],
-            (None, Err(_)) => self
-                .lookup(proxy.host(), false)
-                .await
-                .map_err(|e| match e {
-                    Error::Dns(msg, source) => {
-                        Error::Proxy(format!("cannot resolve proxy: {msg}"), source)
-                    }
-                    e => e,
-                })?,
+            (None, Err(_)) => {
+                self.connector
+                    .lookup(proxy.host(), false)
+                    .await
+                    .map_err(|e| match e {
+                        Error::Dns(msg, source) => {
+                            Error::Proxy(format!("cannot resolve proxy: {msg}"), source)
+                        }
+                        e => e,
+                    })?
+            }
         };
         let proxy_addrs: Vec<SocketAddr> = proxy_ips
             .into_iter()
             .filter(|ip| {
-                self.local_address
+                self.config
+                    .local_address
                     .is_none_or(|local| local.is_ipv4() == ip.is_ipv4())
             })
             .map(|ip| SocketAddr::new(ip, proxy.port()))
@@ -343,21 +333,18 @@ impl super::Client {
         host: &str,
         port: u16,
     ) -> Result<BoxedIo, Error> {
-        let target = (host, port);
-        let stream = match &proxy.auth {
-            Some(auth) => {
-                tokio_socks::tcp::Socks5Stream::connect_with_password_and_socket(
-                    tcp,
-                    target,
-                    &auth.username,
-                    &auth.password,
-                )
-                .await
-            }
-            None => tokio_socks::tcp::Socks5Stream::connect_with_socket(tcp, target).await,
-        }
-        .map_err(|e| Error::Proxy(format!("SOCKS5 error: {e}"), crate::error::boxed(e)))?;
-        Ok(Box::new(stream.into_inner()))
+        let mut tcp = tcp;
+        let auth = proxy
+            .auth
+            .as_ref()
+            .map(|auth| (auth.username.as_str(), auth.password.as_str()));
+        crate::socks5::negotiate(
+            &mut tcp,
+            auth,
+            crate::socks5::Command::Connect { host, port },
+        )
+        .await?;
+        Ok(Box::new(tcp))
     }
 
     #[cfg(not(feature = "socks"))]
@@ -389,36 +376,21 @@ impl super::Client {
         };
         io.write_all(request.as_bytes()).await.map_err(proxy_io)?;
 
-        let mut buf = BytesMut::with_capacity(1024);
-        let head_end = loop {
-            if let Some(end) = crate::http1::find_header_end(&buf) {
-                break end;
-            }
-            if buf.len() > crate::http1::MAX_HEADER_SIZE {
-                return Err(Error::Proxy("CONNECT response head too large".into(), None));
-            }
-            buf.reserve(1024);
-            if io.read_buf(&mut buf).await.map_err(proxy_io)? == 0 {
-                return Err(Error::Proxy(
-                    "proxy closed the connection during CONNECT".into(),
-                    None,
-                ));
-            }
-        };
-
-        let response = crate::http1::parse_head(&buf[..head_end]).map_err(|e| {
-            Error::Proxy(
-                format!("invalid CONNECT response: {e}"),
-                crate::error::boxed(e),
-            )
-        })?;
+        let response = crate::http1::read_response_headers(&mut io)
+            .await
+            .map_err(|e| match e {
+                Error::Io(e) => proxy_io(e),
+                e => {
+                    let message = format!("invalid CONNECT response: {e}");
+                    Error::Proxy(message, crate::error::boxed(e))
+                }
+            })?;
         match response.status {
             200..300 => {
-                let rest = buf.split_off(head_end).freeze();
-                if rest.is_empty() {
+                if response.leftover.is_empty() {
                     Ok(io)
                 } else {
-                    Ok(Box::new(PrefixedStream::new(rest, io)))
+                    Ok(Box::new(PrefixedStream::new(response.leftover, io)))
                 }
             }
             407 => Err(Error::Proxy(
@@ -436,18 +408,17 @@ impl super::Client {
     pub(super) fn proxy_request_headers(&self, proxy: &ProxyConfig) -> Vec<(String, String)> {
         let mut headers = Vec::new();
         let has_manual_auth = self
+            .config
             .proxy_headers
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("proxy-authorization"));
-        if !has_manual_auth {
-            if let Some(auth) = &proxy.auth {
-                use base64::Engine;
-                let encoded = base64::engine::general_purpose::STANDARD
-                    .encode(format!("{}:{}", auth.username, auth.password));
-                headers.push(("Proxy-Authorization".into(), format!("Basic {encoded}")));
-            }
+        if !has_manual_auth && let Some(auth) = &proxy.auth {
+            use base64::Engine;
+            let encoded = base64::engine::general_purpose::STANDARD
+                .encode(format!("{}:{}", auth.username, auth.password));
+            headers.push(("Proxy-Authorization".into(), format!("Basic {encoded}")));
         }
-        headers.extend(self.proxy_headers.iter().cloned());
+        headers.extend(self.config.proxy_headers.iter().cloned());
         headers
     }
 
@@ -482,6 +453,7 @@ impl super::Client {
                 alpn,
                 ech_config.as_deref(),
                 Some(&session_key),
+                proxy,
             )
             .await;
         match first {
@@ -501,6 +473,7 @@ impl super::Client {
                         alpn,
                         Some(&retry_configs),
                         Some(&session_key),
+                        proxy,
                     )
                     .await
                     .map_err(|f| f.error)?;
@@ -516,20 +489,25 @@ impl super::Client {
         alpn: AlpnMode,
         ech_config: Option<&[u8]>,
         session_key: Option<&str>,
+        proxy: Option<&ProxyConfig>,
     ) -> Result<SslStream<BoxedIo>, TlsFailure> {
         let resumes = self.profile.header_family != Some(super::headers::Family::Safari);
-        let session = match (self.session_cache.as_ref(), session_key) {
+        let session = match (self.connector.session_cache.as_ref(), session_key) {
             (Some(cache), Some(key)) if resumes => Some((cache, key)),
             _ => None,
         };
+        let route = super::aia::Route {
+            proxy: proxy.cloned(),
+        };
         handshake(
-            &self.tls_connector,
+            &self.connector.tls_connector,
             &self.profile.tls,
             io,
             host,
             alpn,
             session,
             ech_config,
+            Some(route),
         )
         .await
     }
@@ -555,6 +533,7 @@ impl super::Client {
             AlpnMode::Http11Only,
             None,
             None,
+            None,
         )
         .await
         .map_err(|f| {
@@ -574,13 +553,14 @@ impl super::Client {
     }
 
     fn proxy_tls(&self) -> Result<&ProxyTls, Error> {
-        if let Some(proxy_tls) = self.proxy_tls.get() {
+        if let Some(proxy_tls) = self.connector.proxy_tls.get() {
             return Ok(proxy_tls);
         }
         let mut config = self.profile.tls.clone();
-        config.danger_accept_invalid_certs = self.danger_accept_invalid_proxy_certs;
-        let connector = TlsConnector::build_proxy_connector(&config, &self.proxy_ca_certs)?;
+        config.danger_accept_invalid_certs = self.config.danger_accept_invalid_proxy_certs;
+        let connector = TlsConnector::build_proxy_connector(&config, &self.config.proxy_ca_certs)?;
         Ok(self
+            .connector
             .proxy_tls
             .get_or_init(|| ProxyTls { connector, config }))
     }
@@ -593,7 +573,7 @@ impl super::Client {
     }
 
     pub(super) async fn get_ech_config(&self, host: &str, port: u16) -> Option<Vec<u8>> {
-        if self.doh_resolver.is_none() && !self.follows_https_rr() {
+        if self.connector.doh_resolver.is_none() && !self.follows_https_rr() {
             return None;
         }
         let wait = if self.is_chromium() {
@@ -632,15 +612,18 @@ impl super::Client {
         {
             return None;
         }
-        let cached = match &self.doh_resolver {
+        let cached = match &self.connector.doh_resolver {
             Some(resolver) => resolver.cached_https_records(host),
-            None => self.native_https_resolver.cached_https_records(host),
+            None => self
+                .connector
+                .native_https_resolver
+                .cached_https_records(host),
         };
         let records = match cached {
             Some(records) => records,
             None => {
-                let doh = self.doh_resolver.clone();
-                let native = self.native_https_resolver.clone();
+                let doh = self.connector.doh_resolver.clone();
+                let native = self.connector.native_https_resolver.clone();
                 let name = host.to_string();
                 let lookup = tokio::spawn(async move {
                     match doh {
@@ -734,6 +717,7 @@ impl From<Error> for TlsFailure {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handshake(
     connector: &SslConnector,
     config: &TlsConfig,
@@ -742,8 +726,9 @@ async fn handshake(
     alpn: AlpnMode,
     session: Option<(&SessionCache, &str)>,
     ech_config: Option<&[u8]>,
+    route: Option<super::aia::Route>,
 ) -> Result<SslStream<BoxedIo>, TlsFailure> {
-    let ssl = TlsConnector::configure_connection(
+    let mut ssl = TlsConnector::configure_connection(
         connector,
         config,
         host,
@@ -752,6 +737,9 @@ async fn handshake(
         ech_config,
     )
     .map_err(TlsFailure::from)?;
+    if let Some(route) = route {
+        ssl.set_ex_data(super::aia::route_index(), route);
+    }
 
     let mut stream = SslStream::new(ssl, io).map_err(|e| TlsFailure::from(Error::from(e)))?;
     match Pin::new(&mut stream).connect().await {
@@ -762,8 +750,14 @@ async fn handshake(
             } else {
                 None
             };
+            let error = match stream.ssl().verify_result() {
+                Err(reason) if reason != X509VerifyError::INVALID_CALL => {
+                    Error::Certificate(e, reason)
+                }
+                _ => Error::Tls(e),
+            };
             Err(TlsFailure {
-                error: Error::Tls(e),
+                error,
                 ech_retry_configs,
             })
         }
@@ -845,4 +839,26 @@ fn interleave_families(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
         }
     }
     out
+}
+
+impl super::Connector {
+    async fn lookup(&self, host: &str, use_doh: bool) -> Result<Vec<IpAddr>, Error> {
+        let doh = self.doh_resolver.as_ref().filter(|_| use_doh);
+
+        if let Some(addrs) = crate::util::lock_recover(&self.host_cache).get(host, doh.is_some()) {
+            return Ok(addrs);
+        }
+        let addrs: Vec<IpAddr> = match doh {
+            Some(resolver) => resolver.resolve(host).await?,
+            None => tokio::net::lookup_host((host, 0))
+                .await
+                .map_err(|e| Error::Dns(format!("resolving {host}: {e}"), crate::error::boxed(e)))?
+                .map(|addr| addr.ip())
+                .collect(),
+        };
+        if !addrs.is_empty() {
+            crate::util::lock_recover(&self.host_cache).insert(host, doh.is_some(), addrs.clone());
+        }
+        Ok(addrs)
+    }
 }

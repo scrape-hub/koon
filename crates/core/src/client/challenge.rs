@@ -10,7 +10,12 @@ use crate::error::Error;
 
 pub(super) const MAX_ROUNDS: usize = 3;
 
-pub(super) const MAX_PAGE: usize = 32 * 1024;
+const MAX_PAGE: usize = 32 * 1024;
+
+pub(super) const fn max_page(solve: bool) -> usize {
+    let _ = solve;
+    MAX_PAGE
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct BmVerify {
@@ -160,28 +165,25 @@ impl super::Client {
         url: &str,
         options: &RequestOptions,
     ) -> bool {
-        let navigates = *method == Method::GET || (self.solve && *method == Method::POST);
-        if !self.solve_challenges || self.cookie_jar.is_none() || !navigates {
+        let navigates = *method == Method::GET || (self.config.solve && *method == Method::POST);
+        if !self.config.solve_challenges || self.session.cookie_jar.is_none() || !navigates {
             return false;
         }
-        let Ok(uri) = url.parse::<Uri>() else {
+        let Ok(uri) = super::execute::parse_url(url) else {
             return false;
         };
         let context = headers::RequestContext::new(
             headers::Family::of(&self.profile),
             method,
             &uri,
-            &self.custom_headers,
+            &self.config.custom_headers,
             &options.headers,
             &[],
             None,
         );
-        let dest = options
-            .headers
-            .iter()
-            .chain(&self.custom_headers)
-            .find(|(k, _)| k.eq_ignore_ascii_case("sec-fetch-dest"));
-        context.navigation() && dest.is_none_or(|(_, d)| d.eq_ignore_ascii_case("document"))
+        let dest = headers::header_value(&options.headers, "sec-fetch-dest")
+            .or_else(|| headers::header_value(&self.config.custom_headers, "sec-fetch-dest"));
+        context.navigation() && dest.is_none_or(|d| d.eq_ignore_ascii_case("document"))
     }
 
     pub(super) async fn run_bm_verify(
@@ -213,7 +215,7 @@ impl super::Client {
                 challenge.body.clone().into(),
                 self.subresource_options(options, xhr_headers, started)?,
                 PageRequest::Xhr { sync: true },
-                None,
+                (None, None),
             )
             .await?
             .0;
@@ -230,7 +232,7 @@ impl super::Client {
                     super::Body::empty(),
                     self.subresource_options(options, frame_headers, started)?,
                     PageRequest::Caller,
-                    None,
+                    (None, None),
                 )
                 .await;
         }
@@ -337,9 +339,9 @@ pub(super) fn is_html(headers: &[(String, String)]) -> bool {
         .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"))
 }
 
-pub(super) fn may_be_challenge(headers: &[(String, String)]) -> bool {
+pub(super) fn may_be_challenge(headers: &[(String, String)], max: usize) -> bool {
     is_html(headers)
         && headers::header_value(headers, "content-length")
             .and_then(|len| len.trim().parse::<usize>().ok())
-            .is_none_or(|len| len <= MAX_PAGE)
+            .is_none_or(|len| len <= max)
 }

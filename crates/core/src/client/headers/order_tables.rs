@@ -1,33 +1,10 @@
-pub(super) const CUSTOM: &str = "<custom>";
+use crate::client::client_hints::Hint;
 
-pub(super) const CHROMIUM_NAV: &[&str] = &[
-    "content-length",
-    "cache-control",
-    CUSTOM,
-    "device-memory",
-    "sec-ch-device-memory",
-    "dpr",
-    "sec-ch-dpr",
-    "viewport-width",
-    "sec-ch-viewport-width",
-    "sec-ch-viewport-height",
-    "rtt",
-    "downlink",
-    "ect",
-    "sec-ch-ua",
-    "sec-ch-ua-mobile",
-    "sec-ch-ua-full-version",
-    "sec-ch-ua-arch",
-    "sec-ch-ua-platform",
-    "sec-ch-ua-platform-version",
-    "sec-ch-ua-model",
-    "sec-ch-ua-bitness",
-    "sec-ch-ua-wow64",
-    "sec-ch-ua-full-version-list",
-    "sec-ch-ua-form-factors",
-    "sec-ch-prefers-color-scheme",
-    "sec-ch-prefers-reduced-motion",
-    "sec-ch-prefers-reduced-transparency",
+pub(crate) const CUSTOM: &str = "<custom>";
+
+const CHROMIUM_NAV_HEAD: [&str; 3] = ["content-length", "cache-control", CUSTOM];
+
+const CHROMIUM_NAV_TAIL: [&str; 16] = [
     "upgrade-insecure-requests",
     "content-type",
     "user-agent",
@@ -46,6 +23,52 @@ pub(super) const CHROMIUM_NAV: &[&str] = &[
     "priority",
 ];
 
+const CHROMIUM_NAV_LEN: usize = CHROMIUM_NAV_HEAD.len() + Hint::ALL.len() + CHROMIUM_NAV_TAIL.len();
+
+const fn chromium_nav() -> [&'static str; CHROMIUM_NAV_LEN] {
+    let mut order = [""; CHROMIUM_NAV_LEN];
+    let mut n = 0;
+    let mut i = 0;
+    while i < CHROMIUM_NAV_HEAD.len() {
+        order[n] = CHROMIUM_NAV_HEAD[i];
+        n += 1;
+        i += 1;
+    }
+    i = 0;
+    while i < Hint::ALL.len() {
+        order[n] = Hint::ALL[i].header();
+        n += 1;
+        i += 1;
+    }
+    i = 0;
+    while i < CHROMIUM_NAV_TAIL.len() {
+        order[n] = CHROMIUM_NAV_TAIL[i];
+        n += 1;
+        i += 1;
+    }
+    order
+}
+
+const CHROMIUM_NAV_ORDER: [&str; CHROMIUM_NAV_LEN] = chromium_nav();
+
+pub(crate) const CHROMIUM_NAV: &[&str] = &CHROMIUM_NAV_ORDER;
+
+pub(super) const CHROMIUM_SERVICE_WORKER: &[&str] = &[
+    "cache-control",
+    "accept",
+    "service-worker",
+    "sec-fetch-site",
+    "sec-fetch-mode",
+    "sec-fetch-dest",
+    "referer",
+    "user-agent",
+    "accept-encoding",
+    "accept-language",
+    "cookie",
+    "if-modified-since",
+    "priority",
+];
+
 pub(super) const CHROMIUM_NETWORK_TAIL: &[&str] = &[
     "accept",
     "sec-gpc",
@@ -61,7 +84,7 @@ pub(super) const CHROMIUM_NETWORK_TAIL: &[&str] = &[
     "priority",
 ];
 
-pub(super) const FIREFOX_NAV: &[&str] = &[
+pub(crate) const FIREFOX_NAV: &[&str] = &[
     "user-agent",
     "accept",
     "accept-language",
@@ -149,7 +172,7 @@ pub(super) const FIREFOX_REDIRECT: &[&str] = &[
     "te",
 ];
 
-pub(super) const OKHTTP: &[&str] = &[
+pub(crate) const OKHTTP: &[&str] = &[
     CUSTOM,
     "content-type",
     "content-length",
@@ -162,7 +185,7 @@ pub(super) const OKHTTP: &[&str] = &[
 
 pub(super) const OKHTTP_IF_ABSENT: &[&str] = &["connection", "accept-encoding", "user-agent"];
 
-pub(super) const SAFARI_SONOMA_GET: &[&str] = &[
+pub(crate) const SAFARI_SONOMA_GET: &[&str] = &[
     "accept",
     "sec-fetch-site",
     "cookie",
@@ -171,6 +194,18 @@ pub(super) const SAFARI_SONOMA_GET: &[&str] = &[
     "user-agent",
     "accept-language",
     "sec-fetch-dest",
+    CUSTOM,
+];
+
+pub(crate) const SAFARI_NAV: &[&str] = &[
+    "sec-fetch-dest",
+    "user-agent",
+    "accept",
+    "sec-fetch-site",
+    "sec-fetch-mode",
+    "accept-language",
+    "priority",
+    "accept-encoding",
     CUSTOM,
 ];
 
@@ -247,7 +282,7 @@ pub(super) const SAFARI_SONOMA_H3_BODY: &[&str] = &[
     CUSTOM,
 ];
 
-pub(super) const SAFARI_SONOMA_LEGACY_FIRST: &[&str] = &[
+pub(crate) const SAFARI_SONOMA_LEGACY_FIRST: &[&str] = &[
     "user-agent",
     "accept",
     "accept-language",

@@ -1,6 +1,6 @@
 use crate::http2::config::{
-    ConnectionPing, HeaderCompression, HeadersPriority, Http2Config, PseudoHeader, SettingId,
-    StreamDep, WindowUpdateRule,
+    ConnectionPing, DataFraming, HeaderCompression, HeadersPriority, Http2Config, PseudoHeader,
+    SettingId, StreamDep, WindowUpdateRule,
 };
 
 const CHROMIUM_STREAM_WINDOW: u32 = 6 * 1024 * 1024;
@@ -55,6 +55,11 @@ pub fn chrome_http2() -> Http2Config {
         write_frames_individually: true,
         write_preface_alone: false,
         write_data_with_headers: false,
+        data_framing: DataFraming::Blocks {
+            read: 16_375,
+            frame: 16_375,
+        },
+        write_data_by_read: false,
         max_header_frame_size: Some(16_383 - 9),
         ping: Some(ConnectionPing::BeforeRequest {
             idle_ms: 10_000,

@@ -7,6 +7,7 @@ use tokio::sync::OnceCell;
 
 use super::HttpsRecord;
 use crate::Error;
+use crate::util::GrowingLru;
 
 const HTTPS_CACHE_TTL: Duration = Duration::from_secs(300);
 
@@ -17,15 +18,23 @@ struct Entry {
     expires: Instant,
 }
 
-#[derive(Default)]
 pub(super) struct HttpsRecordCache {
-    entries: Mutex<HashMap<String, Entry>>,
+    entries: Mutex<GrowingLru<String, Entry>>,
     in_flight: Mutex<HashMap<String, Arc<OnceCell<Vec<HttpsRecord>>>>>,
+}
+
+impl Default for HttpsRecordCache {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(GrowingLru::new(HTTPS_CACHE_SIZE)),
+            in_flight: Mutex::default(),
+        }
+    }
 }
 
 impl HttpsRecordCache {
     pub(super) fn get(&self, hostname: &str) -> Option<Vec<HttpsRecord>> {
-        let cache = crate::util::lock_recover(&self.entries);
+        let mut cache = crate::util::lock_recover(&self.entries);
         cache
             .get(hostname)
             .filter(|entry| entry.expires > Instant::now())
@@ -34,24 +43,11 @@ impl HttpsRecordCache {
 
     pub(super) fn insert(&self, hostname: &str, records: Vec<HttpsRecord>) {
         let mut cache = crate::util::lock_recover(&self.entries);
-        let now = Instant::now();
-        if cache.len() >= HTTPS_CACHE_SIZE {
-            cache.retain(|_, entry| entry.expires > now);
-        }
-        if cache.len() >= HTTPS_CACHE_SIZE {
-            let oldest = cache
-                .iter()
-                .min_by_key(|(_, entry)| entry.expires)
-                .map(|(host, _)| host.clone());
-            if let Some(host) = oldest {
-                cache.remove(&host);
-            }
-        }
-        cache.insert(
+        cache.put(
             hostname.to_string(),
             Entry {
                 records,
-                expires: now + HTTPS_CACHE_TTL,
+                expires: Instant::now() + HTTPS_CACHE_TTL,
             },
         );
     }

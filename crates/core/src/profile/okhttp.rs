@@ -1,12 +1,14 @@
 use std::borrow::Cow;
 
 use crate::Error;
-use crate::http2::config::{Http2Config, PseudoHeader, SettingId};
+use crate::http2::config::{DataFraming, Http2Config, PseudoHeader, SettingId};
 use crate::tls::config::{
     AlpnProtocol, EchGrease, ExtensionOrder, TlsConfig, TlsVersion, TrustAnchorOrder,
 };
 
+use super::in_table_order;
 use super::{BrowserProfile, HeaderFamily, Os};
+use crate::client::headers::order_tables::OKHTTP;
 
 /// `OkHttp` profile factory (Android app HTTP client).
 ///
@@ -175,6 +177,7 @@ fn okhttp_http2() -> Http2Config {
         write_frames_individually: true,
         write_preface_alone: true,
         write_data_with_headers: true,
+        data_framing: DataFraming::Okio { segment: 8192 },
         goaway_on_close: false,
         close_notify: true,
         ..Http2Config::default()
@@ -182,8 +185,11 @@ fn okhttp_http2() -> Http2Config {
 }
 
 fn okhttp_headers(release: &str) -> Vec<(String, String)> {
-    vec![
-        ("accept-encoding".into(), "gzip".into()),
-        ("user-agent".into(), format!("okhttp/{release}")),
-    ]
+    in_table_order(
+        vec![
+            ("accept-encoding".into(), "gzip".into()),
+            ("user-agent".into(), format!("okhttp/{release}")),
+        ],
+        OKHTTP,
+    )
 }

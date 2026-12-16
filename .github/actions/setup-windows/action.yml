@@ -69,5 +69,4 @@ runs:
         echo $llvm >> $env:GITHUB_PATH
         echo "CC=clang-cl" >> $env:GITHUB_ENV
         echo "CXX=clang-cl" >> $env:GITHUB_ENV
-        echo "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
         & "$llvm\clang-cl.exe" --version

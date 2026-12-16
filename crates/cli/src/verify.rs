@@ -52,7 +52,7 @@ Examples:
   koon verify
   koon verify -b firefox154-windows chrome-mobile
   koon verify -b chrome --server-padding 6000
-  koon verify --json --proxy http://user:pass@host:8080
+  KOON_PROXY=http://user:pass@host:8080 koon verify --json
 
 Exit codes:
   0   every checked field matches (profiles without reference included)

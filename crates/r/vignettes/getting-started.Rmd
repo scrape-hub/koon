@@ -13,7 +13,7 @@ knitr::opts_chunk$set(collapse = TRUE, comment = "#>", eval = FALSE)
 
 ## Installation
 
-koon requires a Rust toolchain (rustc >= 1.85). Install from source:
+koon requires a Rust toolchain (rustc >= 1.95). Install from source:
 
 ```{r}
 # install.packages("remotes")

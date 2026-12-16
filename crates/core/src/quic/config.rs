@@ -21,6 +21,13 @@ pub struct QuicConfig {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reset_stream_at: bool,
 
+    /// Sends a PRIORITY_UPDATE frame (RFC 9218) on the control stream for every request whose
+    /// `priority` header is not the default (`u=3`), with the header's priority as neqo writes it
+    /// (`u=0,i`). Only the Neqo stack reads this, from Firefox 162 on (neqo's
+    /// `send_initial_priority_update`); the Chromium stack always sends these frames, Apple's never.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub priority_update: bool,
+
     /// The TLS ClientHello inside QUIC, which browsers configure apart from their TCP one (Chrome
     /// sends no GREASE and other signature algorithms in QUIC, Firefox permutes its extensions).
     /// `None` uses the profile's TCP [`tls`](crate::profile::BrowserProfile::tls). Either way ALPN

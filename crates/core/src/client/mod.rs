@@ -1,3 +1,4 @@
+pub(crate) mod aia;
 mod alt_svc;
 mod blink_header_map;
 mod blocked;
@@ -15,6 +16,7 @@ mod h2;
 mod h3;
 pub(crate) mod headers;
 mod options;
+pub(crate) mod page_limits;
 pub(crate) mod partition;
 pub(crate) mod request_body;
 pub(crate) mod response;
@@ -103,6 +105,16 @@ const NO_TIMEOUT: Duration = Duration::from_secs(315_360_000);
 /// Builder for a [`Client`], created with [`Client::builder`].
 pub struct ClientBuilder {
     profile: BrowserProfile,
+    config: Config,
+    cookie_jar: bool,
+    session_resumption: bool,
+    locale: Option<String>,
+    geoip: bool,
+    doh_resolver: Option<DohResolver>,
+    native_https_resolver: Option<crate::dns::NativeHttpsResolver>,
+}
+
+pub(crate) struct Config {
     proxy: Option<ProxyConfig>,
     proxy_rotation: Option<ProxyRotation>,
     timeout: Duration,
@@ -113,24 +125,47 @@ pub struct ClientBuilder {
     solve: bool,
     early_hints: bool,
     socks_http3: bool,
-    cookie_jar: bool,
-    session_resumption: bool,
     local_address: Option<IpAddr>,
     on_request: Option<OnRequestHook>,
     on_response: Option<OnResponseHook>,
     on_redirect: Option<OnRedirectHook>,
     max_retries: u32,
     resend_posts: bool,
-    locale: Option<String>,
-    geoip: bool,
+    max_response_body: u64,
     proxy_headers: Vec<(String, String)>,
     proxy_ca_certs: Vec<X509>,
     danger_accept_invalid_proxy_certs: bool,
-    ip_version: Option<IpVersion>,
+    pub(super) ip_version: Option<IpVersion>,
     resolve_overrides: ResolveOverrides,
-    doh_resolver: Option<DohResolver>,
-    native_https_resolver: Option<crate::dns::NativeHttpsResolver>,
-    max_response_body: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            proxy: None,
+            proxy_rotation: None,
+            timeout: Duration::from_secs(30),
+            custom_headers: Vec::new(),
+            follow_redirects: true,
+            max_redirects: 10,
+            solve_challenges: true,
+            solve: false,
+            early_hints: false,
+            socks_http3: false,
+            local_address: None,
+            on_request: None,
+            on_response: None,
+            on_redirect: None,
+            max_retries: 0,
+            resend_posts: true,
+            max_response_body: DEFAULT_MAX_RESPONSE_BODY,
+            proxy_headers: Vec::new(),
+            proxy_ca_certs: Vec::new(),
+            danger_accept_invalid_proxy_certs: false,
+            ip_version: None,
+            resolve_overrides: HashMap::new(),
+        }
+    }
 }
 
 const DEFAULT_MAX_RESPONSE_BODY: u64 = 100 * 1024 * 1024;
@@ -231,34 +266,13 @@ impl ClientBuilder {
     fn new(profile: BrowserProfile) -> Self {
         Self {
             profile,
-            proxy: None,
-            proxy_rotation: None,
-            timeout: Duration::from_secs(30),
-            custom_headers: Vec::new(),
-            follow_redirects: true,
-            max_redirects: 10,
-            solve_challenges: true,
-            solve: false,
-            early_hints: false,
-            socks_http3: false,
+            config: Config::default(),
             cookie_jar: true,
             session_resumption: true,
-            local_address: None,
-            on_request: None,
-            on_response: None,
-            on_redirect: None,
-            max_retries: 0,
-            resend_posts: true,
             locale: None,
             geoip: false,
-            proxy_headers: Vec::new(),
-            proxy_ca_certs: Vec::new(),
-            danger_accept_invalid_proxy_certs: false,
-            ip_version: None,
-            resolve_overrides: HashMap::new(),
             doh_resolver: None,
             native_https_resolver: None,
-            max_response_body: DEFAULT_MAX_RESPONSE_BODY,
         }
     }
 
@@ -267,7 +281,7 @@ impl ClientBuilder {
     /// (see [`proxy_ca_certs`](Self::proxy_ca_certs)). [`Error::Proxy`] if the URL is invalid or
     /// has another scheme.
     pub fn proxy(mut self, proxy_url: &str) -> Result<Self, Error> {
-        self.proxy = Some(ProxyConfig::parse(proxy_url)?);
+        self.config.proxy = Some(ProxyConfig::parse(proxy_url)?);
         Ok(self)
     }
 
@@ -275,7 +289,7 @@ impl ClientBuilder {
     /// Takes precedence over [`proxy`](Self::proxy). [`Error::Proxy`] if the list is empty or a URL
     /// is invalid.
     pub fn proxies(mut self, proxy_urls: &[&str]) -> Result<Self, Error> {
-        self.proxy_rotation = Some(ProxyRotation::new(proxy_urls)?);
+        self.config.proxy_rotation = Some(ProxyRotation::new(proxy_urls)?);
         Ok(self)
     }
 
@@ -283,7 +297,7 @@ impl ClientBuilder {
     /// [`Duration::ZERO`] disables it. Default: 30 seconds.
     #[must_use]
     pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = if timeout.is_zero() {
+        self.config.timeout = if timeout.is_zero() {
             NO_TIMEOUT
         } else {
             timeout.min(NO_TIMEOUT)
@@ -295,14 +309,14 @@ impl ClientBuilder {
     /// keep their browser position; a later call replaces the headers of an earlier one.
     #[must_use]
     pub fn headers(mut self, headers: Vec<(String, String)>) -> Self {
-        self.custom_headers = headers;
+        self.config.custom_headers = headers;
         self
     }
 
     /// Sets whether redirects are followed. Default: `true`.
     #[must_use]
     pub fn follow_redirects(mut self, follow: bool) -> Self {
-        self.follow_redirects = follow;
+        self.config.follow_redirects = follow;
         self
     }
 
@@ -310,7 +324,7 @@ impl ClientBuilder {
     /// [`Error::TooManyRedirects`]. Default: 10.
     #[must_use]
     pub fn max_redirects(mut self, max: u32) -> Self {
-        self.max_redirects = max;
+        self.config.max_redirects = max;
         self
     }
 
@@ -320,7 +334,7 @@ impl ClientBuilder {
     /// cleared. Default: `true`.
     #[must_use]
     pub fn solve_challenges(mut self, solve: bool) -> Self {
-        self.solve_challenges = solve;
+        self.config.solve_challenges = solve;
         self
     }
 
@@ -332,7 +346,7 @@ impl ClientBuilder {
     /// a 103 over HTTP/2; all other Safari profiles ignore it. Default: `false`.
     #[must_use]
     pub fn early_hints(mut self, enabled: bool) -> Self {
-        self.early_hints = enabled;
+        self.config.early_hints = enabled;
         self
     }
 
@@ -344,7 +358,7 @@ impl ClientBuilder {
     /// switch a session's IP between HTTP/2 and HTTP/3.
     #[must_use]
     pub fn socks_http3(mut self, enabled: bool) -> Self {
-        self.socks_http3 = enabled;
+        self.config.socks_http3 = enabled;
         self
     }
 
@@ -360,7 +374,7 @@ impl ClientBuilder {
     /// the cap. Default: 100 MiB.
     #[must_use]
     pub fn max_response_body(mut self, max: u64) -> Self {
-        self.max_response_body = if max == 0 { u64::MAX } else { max };
+        self.config.max_response_body = if max == 0 { u64::MAX } else { max };
         self
     }
 
@@ -382,7 +396,7 @@ impl ClientBuilder {
     /// to.
     #[must_use]
     pub fn local_address(mut self, addr: IpAddr) -> Self {
-        self.local_address = Some(addr);
+        self.config.local_address = Some(addr);
         self
     }
 
@@ -393,7 +407,7 @@ impl ClientBuilder {
     where
         F: Fn(&str, &str) -> Result<(), Error> + Send + Sync + 'static,
     {
-        self.on_request = Some(Arc::new(f));
+        self.config.on_request = Some(Arc::new(f));
         self
     }
 
@@ -403,7 +417,7 @@ impl ClientBuilder {
     where
         F: Fn(u16, &str, &[(String, String)]) -> Result<(), Error> + Send + Sync + 'static,
     {
-        self.on_response = Some(Arc::new(f));
+        self.config.on_response = Some(Arc::new(f));
         self
     }
 
@@ -413,7 +427,7 @@ impl ClientBuilder {
     where
         F: Fn(u16, &str, &[(String, String)]) -> Result<bool, Error> + Send + Sync + 'static,
     {
-        self.on_redirect = Some(Arc::new(f));
+        self.config.on_redirect = Some(Arc::new(f));
         self
     }
 
@@ -423,7 +437,7 @@ impl ClientBuilder {
     /// exact rule.
     #[must_use]
     pub fn max_retries(mut self, n: u32) -> Self {
-        self.max_retries = n;
+        self.config.max_retries = n;
         self
     }
 
@@ -436,7 +450,7 @@ impl ClientBuilder {
     /// Default: `true`.
     #[must_use]
     pub fn resend_posts(mut self, enabled: bool) -> Self {
-        self.resend_posts = enabled;
+        self.config.resend_posts = enabled;
         self
     }
 
@@ -468,7 +482,7 @@ impl ClientBuilder {
     /// here replaces the one built from the proxy URL's credentials.
     #[must_use]
     pub fn proxy_headers(mut self, headers: Vec<(String, String)>) -> Self {
-        self.proxy_headers = headers;
+        self.config.proxy_headers = headers;
         self
     }
 
@@ -487,7 +501,7 @@ impl ClientBuilder {
                 None,
             ));
         }
-        self.proxy_ca_certs = certs;
+        self.config.proxy_ca_certs = certs;
         Ok(self)
     }
 
@@ -501,14 +515,14 @@ impl ClientBuilder {
     /// [`TlsConfig::danger_accept_invalid_certs`](crate::tls::TlsConfig::danger_accept_invalid_certs).
     #[must_use]
     pub fn danger_accept_invalid_proxy_certs(mut self, accept: bool) -> Self {
-        self.danger_accept_invalid_proxy_certs = accept;
+        self.config.danger_accept_invalid_proxy_certs = accept;
         self
     }
 
     /// Restricts the addresses of origins to one IP version. Proxies are not affected.
     #[must_use]
     pub fn ip_version(mut self, version: IpVersion) -> Self {
-        self.ip_version = Some(version);
+        self.config.ip_version = Some(version);
         self
     }
 
@@ -520,7 +534,8 @@ impl ClientBuilder {
     #[must_use]
     pub fn resolve(mut self, host: &str, addr: SocketAddr) -> Self {
         let host = connection::strip_brackets(host).to_ascii_lowercase();
-        self.resolve_overrides
+        self.config
+            .resolve_overrides
             .entry((host, addr.port()))
             .or_default()
             .push(addr.ip());
@@ -562,8 +577,8 @@ impl ClientBuilder {
     /// [`locale`](Self::locale) or the profile's own headers/hints; [`Error::Config`] or
     /// [`Error::TlsStack`] if `BoringSSL` rejects the profile's TLS settings.
     pub fn build(mut self) -> Result<Client, Error> {
-        execute::validate_headers(&self.custom_headers)?;
-        execute::validate_headers(&self.proxy_headers)?;
+        execute::validate_headers(&self.config.custom_headers)?;
+        execute::validate_headers(&self.config.proxy_headers)?;
 
         if let Some(ref locale) = self.locale {
             execute::validate_headers(&[("accept-language".to_string(), locale.clone())])?;
@@ -602,8 +617,13 @@ impl ClientBuilder {
             None
         };
 
-        let tls_connector =
-            TlsConnector::build_connector(&self.profile.tls, session_cache.clone())?;
+        let owner = Arc::new(OnceLock::new());
+        let missing_issuers = aia::missing_issuers(owner.clone());
+        let tls_connector = TlsConnector::build_connector(
+            &self.profile.tls,
+            session_cache.clone(),
+            Some(&missing_issuers),
+        )?;
 
         let h2_builder = h2::h2_builder(&self.profile.http2);
 
@@ -614,56 +634,43 @@ impl ClientBuilder {
         };
 
         let pool = Arc::new(browser_pool(headers::Family::of(&self.profile)));
-        let geoip = (self.geoip && (self.locale.is_none() || self.solve))
+        let geoip = (self.geoip && (self.locale.is_none() || self.config.solve))
             .then(|| geoip::GeoCache::new(self.locale.is_none()));
         let inner = ClientInner {
-            geoip,
+            traits: headers::ProfileTraits::of(&self.profile),
+            connector: Connector {
+                tls_connector,
+                session_cache,
+                proxy_tls: OnceLock::new(),
+                doh_resolver: self.doh_resolver.map(Arc::new),
+                native_https_resolver: self
+                    .native_https_resolver
+                    .map_or_else(crate::dns::NativeHttpsResolver::shared, Arc::new),
+                host_cache: Mutex::default(),
+                quic_setup: OnceLock::new(),
+                h3_connections: Arc::default(),
+                h3_attempts: Arc::default(),
+                missing_issuers,
+                aia_cache: aia::Cache::default(),
+            },
+            session: Session {
+                geoip,
+                early_hint_cache: Mutex::default(),
+                cookie_jar: jar,
+                alt_svc: Arc::default(),
+                client_hints: client_hints::ClientHintsState::default(),
+            },
             profile: self.profile,
-            tls_connector,
-            proxy: self.proxy,
-            proxy_rotation: self.proxy_rotation,
-            timeout: self.timeout,
-            custom_headers: self.custom_headers,
-            follow_redirects: self.follow_redirects,
-            max_redirects: self.max_redirects,
-            solve_challenges: self.solve_challenges,
-            solve: self.solve,
-            early_hints: self.early_hints,
-            socks_http3: self.socks_http3,
-            early_hint_cache: Mutex::default(),
-            cookie_jar: jar,
-            session_cache,
-            local_address: self.local_address,
-            on_request: self.on_request,
-            on_response: self.on_response,
-            on_redirect: self.on_redirect,
-            max_retries: self.max_retries,
-            resend_posts: self.resend_posts,
-            max_response_body: self.max_response_body,
-            proxy_headers: self.proxy_headers,
-            proxy_ca_certs: self.proxy_ca_certs,
-            danger_accept_invalid_proxy_certs: self.danger_accept_invalid_proxy_certs,
-            proxy_tls: OnceLock::new(),
-            ip_version: self.ip_version,
-            resolve_overrides: self.resolve_overrides,
-            doh_resolver: self.doh_resolver.map(Arc::new),
-            native_https_resolver: self
-                .native_https_resolver
-                .map_or_else(crate::dns::NativeHttpsResolver::shared, Arc::new),
+            config: self.config,
             h2_builder,
             pool,
-            alt_svc: Arc::default(),
-            host_cache: Mutex::default(),
-            quic_setup: OnceLock::new(),
-            h3_connections: Arc::default(),
-            h3_attempts: Arc::default(),
             total_bytes_sent: AtomicU64::new(0),
             total_bytes_received: Arc::new(AtomicU64::new(0)),
-            client_hints: client_hints::ClientHintsState::default(),
         };
-        Ok(Client {
-            inner: Arc::new(inner),
-        })
+
+        let inner = Arc::new(inner);
+        let _ = owner.set(Arc::downgrade(&inner));
+        Ok(Client { inner })
     }
 }
 
@@ -676,49 +683,39 @@ pub struct Client {
     inner: Arc<ClientInner>,
 }
 
-#[doc(hidden)]
-pub struct ClientInner {
-    profile: BrowserProfile,
+pub(crate) struct Connector {
     tls_connector: SslConnector,
-    proxy: Option<ProxyConfig>,
-    proxy_rotation: Option<ProxyRotation>,
-    timeout: Duration,
-    custom_headers: Vec<(String, String)>,
-    follow_redirects: bool,
-    max_redirects: u32,
-    solve_challenges: bool,
-    solve: bool,
-    early_hints: bool,
-    socks_http3: bool,
-    early_hint_cache: Mutex<early_hints::Cache>,
-    geoip: Option<geoip::GeoCache>,
-    cookie_jar: Option<Mutex<CookieJar>>,
-    session_cache: Option<SessionCache>,
-    local_address: Option<IpAddr>,
-    on_request: Option<OnRequestHook>,
-    on_response: Option<OnResponseHook>,
-    on_redirect: Option<OnRedirectHook>,
-    max_retries: u32,
-    resend_posts: bool,
-    max_response_body: u64,
-    proxy_headers: Vec<(String, String)>,
-    proxy_ca_certs: Vec<X509>,
-    danger_accept_invalid_proxy_certs: bool,
     proxy_tls: OnceLock<connection::ProxyTls>,
-    pub(super) ip_version: Option<IpVersion>,
-    resolve_overrides: ResolveOverrides,
     doh_resolver: Option<Arc<DohResolver>>,
     native_https_resolver: Arc<crate::dns::NativeHttpsResolver>,
-    h2_builder: http2::client::Builder,
-    pool: Arc<ConnectionPool>,
-    alt_svc: Arc<Mutex<alt_svc::AltSvcCache>>,
     host_cache: Mutex<connection::HostCache>,
     quic_setup: OnceLock<Arc<QuicSetup>>,
+    missing_issuers: crate::tls::connector::MissingIssuers,
+    aia_cache: aia::Cache,
+    session_cache: Option<SessionCache>,
     h3_connections: Arc<h3::H3Connections>,
     h3_attempts: Arc<h3::H3Attempts>,
+}
+
+pub(crate) struct Session {
+    cookie_jar: Option<Mutex<CookieJar>>,
+    client_hints: client_hints::ClientHintsState,
+    alt_svc: Arc<Mutex<alt_svc::AltSvcCache>>,
+    early_hint_cache: Mutex<early_hints::Cache>,
+    geoip: Option<geoip::GeoCache>,
+}
+
+#[doc(hidden)]
+pub struct ClientInner {
+    traits: headers::ProfileTraits,
+    connector: Connector,
+    session: Session,
+    config: Config,
+    profile: BrowserProfile,
+    h2_builder: http2::client::Builder,
+    pool: Arc<ConnectionPool>,
     total_bytes_sent: AtomicU64,
     total_bytes_received: Arc<AtomicU64>,
-    client_hints: client_hints::ClientHintsState,
 }
 
 impl Client {
@@ -761,7 +758,7 @@ impl Client {
     /// read stays open until it's done. [`shutdown`](Self::shutdown) ends everything at once.
     pub fn close(&self) {
         let pooled = self.pool.take_all();
-        self.close_h3();
+        self.connector.close_h3();
         drop(pooled);
     }
 
@@ -782,7 +779,11 @@ impl Client {
         method: &str,
         url: &http::Uri,
     ) -> Result<(), Error> {
-        match options.on_request.as_ref().or(self.on_request.as_ref()) {
+        match options
+            .on_request
+            .as_ref()
+            .or(self.config.on_request.as_ref())
+        {
             Some(hook) => hook(method, &url.to_string()),
             None => Ok(()),
         }
@@ -795,7 +796,11 @@ impl Client {
         url: &http::Uri,
         headers: &[(String, String)],
     ) -> Result<(), Error> {
-        match options.on_response.as_ref().or(self.on_response.as_ref()) {
+        match options
+            .on_response
+            .as_ref()
+            .or(self.config.on_response.as_ref())
+        {
             Some(hook) => hook(status, &url.to_string(), headers),
             None => Ok(()),
         }
@@ -808,7 +813,11 @@ impl Client {
         url: &http::Uri,
         headers: &[(String, String)],
     ) -> Result<bool, Error> {
-        match options.on_redirect.as_ref().or(self.on_redirect.as_ref()) {
+        match options
+            .on_redirect
+            .as_ref()
+            .or(self.config.on_redirect.as_ref())
+        {
             Some(hook) => hook(status, &url.to_string(), headers),
             None => Ok(true),
         }
@@ -817,7 +826,7 @@ impl Client {
     /// Removes all cookies from the cookie jar; TLS sessions, pooled connections and other state
     /// are kept.
     pub fn clear_cookies(&self) {
-        if let Some(jar) = &self.cookie_jar {
+        if let Some(jar) = &self.session.cookie_jar {
             crate::util::lock_recover(jar).clear();
         }
     }
@@ -847,9 +856,9 @@ impl Client {
     }
 
     pub(super) fn select_proxy(&self) -> Option<&ProxyConfig> {
-        match &self.proxy_rotation {
+        match &self.config.proxy_rotation {
             Some(rotation) => Some(rotation.next().1),
-            None => self.proxy.as_ref(),
+            None => self.config.proxy.as_ref(),
         }
     }
 
@@ -946,11 +955,13 @@ impl Client {
     /// [`Error::Json`] if serialization fails.
     pub fn save_session(&self) -> Result<String, Error> {
         let cookies = self
+            .session
             .cookie_jar
             .as_ref()
             .map(|jar| crate::util::lock_recover(jar).live_cookies().to_vec());
 
         let tls_sessions = self
+            .connector
             .session_cache
             .as_ref()
             .map(|cache| cache.export().sessions);
@@ -971,15 +982,15 @@ impl Client {
     pub fn load_session(&self, json: &str) -> Result<(), Error> {
         let export: SessionExport = serde_json::from_str(json).map_err(Error::Json)?;
 
-        if let (Some(cookies), Some(jar)) = (export.cookies, &self.cookie_jar) {
-            *crate::util::lock_recover(jar) = CookieJar::from_cookies(cookies);
+        if let (Some(cookies), Some(jar)) = (export.cookies, &self.session.cookie_jar) {
+            crate::util::lock_recover(jar).replace(CookieJar::from_cookies(cookies));
         }
 
-        if let Some(sessions) = export.tls_sessions {
-            if let Some(cache) = &self.session_cache {
-                let cache_export = crate::tls::SessionCacheExport { sessions };
-                cache.import(&cache_export);
-            }
+        if let Some(sessions) = export.tls_sessions
+            && let Some(cache) = &self.connector.session_cache
+        {
+            let cache_export = crate::tls::SessionCacheExport { sessions };
+            cache.import(&cache_export);
         }
 
         Ok(())
@@ -1050,18 +1061,18 @@ impl Client {
             .as_str()
             .parse()
             .map_err(|_| Error::Url(url::ParseError::InvalidDomainCharacter))?;
-        let cookie_context = self.cookie_jar.is_some().then(|| {
+        let cookie_context = self.session.cookie_jar.is_some().then(|| {
             let context = headers::RequestContext::new(
                 headers::Family::of(&self.profile),
                 &http::Method::GET,
                 &http_uri,
-                &self.custom_headers,
+                &self.config.custom_headers,
                 &extra_headers,
                 &[],
                 Some(headers::Mode::Cors),
             );
             headers::cookie_context(
-                headers::cookie_rules(&self.profile),
+                self.traits.cookie_rules,
                 &context,
                 &http::Method::GET,
                 &http_uri,
@@ -1069,6 +1080,7 @@ impl Client {
             )
         });
         let cookie = self
+            .session
             .cookie_jar
             .as_ref()
             .zip(cookie_context.as_ref())
@@ -1091,10 +1103,10 @@ impl Client {
             };
             self.websocket_handshake(&target).await
         };
-        let (ws, response_headers) = tokio::time::timeout(self.timeout, handshake)
+        let (ws, response_headers) = tokio::time::timeout(self.config.timeout, handshake)
             .await
             .map_err(|_| Error::Timeout)??;
-        if let (Some(jar), Some(context)) = (&self.cookie_jar, &cookie_context) {
+        if let (Some(jar), Some(context)) = (&self.session.cookie_jar, &cookie_context) {
             crate::util::lock_recover(jar).store_from_response_in(
                 &http_uri,
                 &response_headers,
@@ -1156,6 +1168,6 @@ impl Client {
 
 impl Drop for ClientInner {
     fn drop(&mut self) {
-        self.close_h3();
+        self.connector.close_h3();
     }
 }

@@ -71,7 +71,7 @@ fn read(answer: &Value, fields: Fields) -> Option<(&str, &str)> {
 
 impl super::Client {
     pub(super) async fn geo(&self, proxy: Option<&ProxyConfig>) -> Result<Option<Arc<Geo>>, Error> {
-        let Some(cache) = &self.geoip else {
+        let Some(cache) = &self.session.geoip else {
             return Ok(None);
         };
         let key = proxy.map(ProxyConfig::url_with_auth).unwrap_or_default();

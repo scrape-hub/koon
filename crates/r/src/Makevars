@@ -17,7 +17,7 @@ $(STATLIB):
 	cd .. && "$(R_HOME)/bin/Rscript" bootstrap.R
 	test -s $(NATIVE_LIBS) || cargo clean --release -p koon-r --manifest-path=./rust/Cargo.toml --target-dir $(TARGET_DIR)
 	cargo rustc $(CARGO_ARGS) -- --print native-static-libs=$(CURDIR)/$(NATIVE_LIBS)
-	cargo run --release --manifest-path=./rust/Cargo.toml --target-dir $(TARGET_DIR) --bin document
+	test -n "$$KOON_R_SKIP_DOCUMENT" || cargo run --release --manifest-path=./rust/Cargo.toml --target-dir $(TARGET_DIR) --bin document
 
 clean:
 	rm -Rf $(SHLIB) $(STATLIB) $(OBJECTS) $(TARGET_DIR)

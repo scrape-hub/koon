@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use btls::ssl::{NameType, SniError, Ssl, SslAcceptor, SslAlert, SslMethod};
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use http::Method;
 use http::uri::Authority;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -361,8 +361,13 @@ async fn shutdown_requested(shutdown_rx: &mut watch::Receiver<bool>) {
     let _ = shutdown_rx.wait_for(|stop| *stop).await;
 }
 
+trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
+type In<'a> = dyn AsyncRead + Unpin + Send + 'a;
+type Out<'a> = dyn AsyncWrite + Unpin + Send + 'a;
+
 async fn handle_connection(mut stream: TcpStream, shared: &Shared) -> Result<(), Error> {
-    let mut buf = Vec::new();
+    let mut buf = BytesMut::new();
     let Some(first) = next_request(&mut stream, &mut buf).await else {
         return Ok(());
     };
@@ -407,16 +412,13 @@ fn authorized(headers: &[(String, String)], auth: Option<&ProxyServerAuth>) -> b
         base64::engine::general_purpose::STANDARD
             .encode(format!("{}:{}", auth.username, auth.password))
     );
-    headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("proxy-authorization"))
-        .is_some_and(|(_, v)| {
-            let given = v.trim().as_bytes();
-            given.len() == expected.len() && btls::memcmp::eq(given, expected.as_bytes())
-        })
+    crate::client::headers::header_value(headers, "proxy-authorization").is_some_and(|v| {
+        let given = v.trim().as_bytes();
+        given.len() == expected.len() && btls::memcmp::eq(given, expected.as_bytes())
+    })
 }
 
-async fn write_auth_required<S: AsyncWrite + Unpin>(stream: &mut S) -> Result<(), Error> {
+async fn write_auth_required(stream: &mut Out<'_>) -> Result<(), Error> {
     let body = "Proxy authentication required";
     let response = format!(
         "HTTP/1.1 407 Proxy Authentication Required\r\n\
@@ -476,12 +478,8 @@ async fn handle_connect(
     result
 }
 
-async fn serve_tunnel<S: AsyncRead + AsyncWrite + Unpin>(
-    tls: &mut S,
-    origin: &str,
-    shared: &Shared,
-) -> Result<(), Error> {
-    let mut buf = Vec::new();
+async fn serve_tunnel(tls: &mut dyn Duplex, origin: &str, shared: &Shared) -> Result<(), Error> {
+    let mut buf = BytesMut::new();
     while let Some(request) = next_request(tls, &mut buf).await {
         if !request.target.starts_with('/') {
             return write_error(tls, 400, "Expected an origin-form request target").await;
@@ -494,10 +492,7 @@ async fn serve_tunnel<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
-async fn next_request<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
-    buf: &mut Vec<u8>,
-) -> Option<ProxyRequest> {
+async fn next_request(stream: &mut dyn Duplex, buf: &mut BytesMut) -> Option<ProxyRequest> {
     let (status, message) = match read_request(stream, buf, CLIENT_IO_TIMEOUT).await {
         Ok(request) => return request,
         Err(Error::Io(_)) => return None,
@@ -508,9 +503,9 @@ async fn next_request<S: AsyncRead + AsyncWrite + Unpin>(
     None
 }
 
-async fn forward<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
-    buf: &mut Vec<u8>,
+async fn forward(
+    stream: &mut dyn Duplex,
+    buf: &mut BytesMut,
     shared: &Shared,
     request: ProxyRequest,
     url: &str,
@@ -658,8 +653,8 @@ fn impersonated_request_headers(
         .collect()
 }
 
-async fn write_response<S: AsyncWrite + Unpin>(
-    stream: &mut S,
+async fn write_response(
+    stream: &mut Out<'_>,
     mut response: StreamingResponse,
     head_only: bool,
     decode: bool,
@@ -668,13 +663,7 @@ async fn write_response<S: AsyncWrite + Unpin>(
     let status = response.status;
     let has_body = !head_only && status >= 200 && status != 204 && status != 304;
     let decoded = decode && response.decode_content();
-    let header = |name: &str| {
-        response
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    };
+    let header = |name: &str| crate::client::headers::header_value(&response.headers, name);
     let content_length = match (decoded, header("transfer-encoding")) {
         (false, None) => header("content-length").and_then(|v| v.trim().parse::<u64>().ok()),
         _ => None,
@@ -704,8 +693,9 @@ async fn write_response<S: AsyncWrite + Unpin>(
     write_all_timeout(stream, head.as_bytes()).await?;
 
     if has_body {
-        while let Some(chunk) = response.next_chunk().await {
-            write_body(stream, &chunk?, chunked).await?;
+        let mut framed = Vec::new();
+        while let Some(chunk) = response.next_bytes().await {
+            write_body(stream, &chunk?, &mut framed, chunked).await?;
             flush_timeout(stream).await?;
         }
         if chunked {
@@ -716,30 +706,27 @@ async fn write_response<S: AsyncWrite + Unpin>(
     Ok(!has_body || content_length.is_some() || chunked)
 }
 
-async fn write_body<S: AsyncWrite + Unpin>(
-    stream: &mut S,
+async fn write_body(
+    stream: &mut Out<'_>,
     data: &[u8],
+    framed: &mut Vec<u8>,
     chunked: bool,
 ) -> Result<(), Error> {
     if data.is_empty() {
         return Ok(());
     }
-    if chunked {
-        let size = format!("{:x}\r\n", data.len());
-        write_all_timeout(stream, size.as_bytes()).await?;
+    if !chunked {
+        return write_all_timeout(stream, data).await;
     }
-    write_all_timeout(stream, data).await?;
-    if chunked {
-        write_all_timeout(stream, b"\r\n").await?;
-    }
-    Ok(())
+    use std::io::Write as _;
+    framed.clear();
+    let _ = write!(framed, "{:x}\r\n", data.len());
+    framed.extend_from_slice(data);
+    framed.extend_from_slice(b"\r\n");
+    write_all_timeout(stream, framed).await
 }
 
-async fn write_error<S: AsyncWrite + Unpin>(
-    stream: &mut S,
-    status: u16,
-    message: &str,
-) -> Result<(), Error> {
+async fn write_error(stream: &mut Out<'_>, status: u16, message: &str) -> Result<(), Error> {
     let response = format!(
         "HTTP/1.1 {status} {}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{message}",
         reason_phrase(status),
@@ -749,17 +736,14 @@ async fn write_error<S: AsyncWrite + Unpin>(
     flush_timeout(stream).await
 }
 
-async fn write_all_timeout<S: AsyncWrite + Unpin>(
-    stream: &mut S,
-    data: &[u8],
-) -> Result<(), Error> {
+async fn write_all_timeout(stream: &mut Out<'_>, data: &[u8]) -> Result<(), Error> {
     tokio::time::timeout(CLIENT_IO_TIMEOUT, stream.write_all(data))
         .await
         .map_err(|_| Error::Timeout)?
         .map_err(Error::Io)
 }
 
-async fn flush_timeout<S: AsyncWrite + Unpin>(stream: &mut S) -> Result<(), Error> {
+async fn flush_timeout(stream: &mut Out<'_>) -> Result<(), Error> {
     tokio::time::timeout(CLIENT_IO_TIMEOUT, stream.flush())
         .await
         .map_err(|_| Error::Timeout)?
@@ -782,16 +766,18 @@ struct ProxyRequest {
     close: bool,
 }
 
-async fn read_request<S: AsyncRead + Unpin>(
-    stream: &mut S,
-    buf: &mut Vec<u8>,
+async fn read_request(
+    stream: &mut In<'_>,
+    buf: &mut BytesMut,
     head_timeout: Duration,
 ) -> Result<Option<ProxyRequest>, Error> {
     let deadline = tokio::time::Instant::now() + head_timeout;
+    let mut scanned = 0;
     let head_len = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
+        if let Some(pos) = buf[scanned..].windows(4).position(|w| w == b"\r\n\r\n") {
+            break scanned + pos + 4;
         }
+        scanned = buf.len().saturating_sub(3);
         if buf.len() > MAX_HEAD_SIZE {
             return Err(Error::Proxy("Request headers too large".into(), None));
         }
@@ -838,7 +824,7 @@ async fn read_request<S: AsyncRead + Unpin>(
             )
         })
         .collect();
-    buf.drain(..head_len);
+    buf.advance(head_len);
 
     let connection_has = |token: &str| {
         headers
@@ -892,21 +878,17 @@ fn request_framing(headers: &[(String, String)]) -> Result<BodyFraming, Error> {
         return Ok(BodyFraming::Chunked);
     }
 
-    let mut length: Option<u64> = None;
-    for value in content_lengths.iter().flat_map(|v| v.split(',')) {
-        let value = value.trim();
-        let parsed = (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| value.parse::<u64>().ok())
-            .flatten()
-            .ok_or_else(|| Error::Proxy(format!("Invalid Content-Length: {value:?}"), None))?;
-        if length.is_some_and(|l| l != parsed) {
-            return Err(Error::Proxy(
-                "Conflicting Content-Length headers".into(),
-                None,
-            ));
+    let length = crate::http1::content_length(content_lengths.iter().copied()).map_err(|e| {
+        use crate::http1::ContentLengthError;
+        match e {
+            ContentLengthError::Invalid { part, .. } => {
+                Error::Proxy(format!("Invalid Content-Length: {part:?}"), None)
+            }
+            ContentLengthError::Conflicting => {
+                Error::Proxy("Conflicting Content-Length headers".into(), None)
+            }
         }
-        length = Some(parsed);
-    }
+    })?;
     Ok(match length {
         Some(length) if length > 0 => BodyFraming::Length(length),
         _ => BodyFraming::Empty,
@@ -919,10 +901,9 @@ struct ClientBody<R> {
 }
 
 impl<R: AsyncRead + Unpin> ClientBody<R> {
-    fn new(stream: R, buffered: &mut Vec<u8>, framing: BodyFraming) -> Self {
-        let buffered = BytesMut::from(&std::mem::take(buffered)[..]);
+    fn new(stream: R, buffered: &mut BytesMut, framing: BodyFraming) -> Self {
         Self {
-            reader: BodyReader::with_buffer(stream, buffered),
+            reader: BodyReader::with_buffer(stream, std::mem::take(buffered)),
             state: BodyState::new(framing),
         }
     }
@@ -954,9 +935,12 @@ impl<R: AsyncRead + Unpin> ClientBody<R> {
         Ok(prefix.freeze())
     }
 
-    fn finish(self, buf: &mut Vec<u8>) {
+    fn finish(self, buf: &mut BytesMut) {
         let (_, rest) = self.reader.into_parts();
-        buf.extend_from_slice(&rest);
+        buf.unsplit(
+            rest.try_into_mut()
+                .unwrap_or_else(|rest| BytesMut::from(&rest[..])),
+        );
     }
 }
 

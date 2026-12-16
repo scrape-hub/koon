@@ -392,6 +392,12 @@ local({
   }
 })
 
+local({
+  method <- Koon[["shutdown"]]
+  body(method) <- call("invisible", body(method))
+  Koon[["shutdown"]] <- method
+})
+
 Koon$new <- function(
   browser = "chrome",
   profile_json = NULL,

@@ -15,11 +15,13 @@ pub(crate) fn site(host: &str) -> String {
     if host.parse::<std::net::Ipv4Addr>().is_ok() {
         return host;
     }
-    psl::domain_str(&host).map(str::to_string).unwrap_or(host)
+    crate::psl::domain(&host)
+        .map(str::to_string)
+        .unwrap_or(host)
 }
 
 pub(crate) fn same_site(host1: &str, host2: &str) -> bool {
-    site(host1) == site(host2)
+    host1.eq_ignore_ascii_case(host2) || site(host1) == site(host2)
 }
 
 #[derive(Debug)]
@@ -49,6 +51,30 @@ impl<K: std::hash::Hash + Eq, V> GrowingLru<K, V> {
         if self.cache.len() > self.max {
             self.cache.pop_lru();
         }
+    }
+
+    pub(crate) fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
+        self.cache.get_mut(key)
+    }
+
+    pub(crate) fn contains<Q>(&self, key: &Q) -> bool
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
+        self.cache.contains(key)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.cache.iter()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.cache.clear();
     }
 
     pub(crate) fn pop<Q>(&mut self, key: &Q) -> Option<V>

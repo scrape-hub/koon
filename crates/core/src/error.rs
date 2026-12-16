@@ -13,6 +13,10 @@ pub enum Error {
     /// `BoringSSL` TLS handshake or session error.
     #[error("TLS error: {0}")]
     Tls(#[from] btls::ssl::Error),
+    /// The server's certificate failed verification: the handshake error and why the certificate
+    /// was rejected (its X.509 verify result, such as an expired certificate or a missing issuer).
+    #[error("TLS error: {0} {1}")]
+    Certificate(#[source] btls::ssl::Error, btls::x509::X509VerifyError),
     /// `BoringSSL` internal error stack.
     #[error("TLS stack error: {0}")]
     TlsStack(#[from] btls::error::ErrorStack),
@@ -184,7 +188,7 @@ impl Error {
     /// Machine-readable error code string for programmatic error handling.
     pub fn code(&self) -> &'static str {
         match self.kind() {
-            Self::Tls(_) | Self::TlsStack(_) => "TLS_ERROR",
+            Self::Tls(_) | Self::Certificate(..) | Self::TlsStack(_) => "TLS_ERROR",
             Self::Http2(_) => "HTTP2_ERROR",
             Self::Quic(..) => "QUIC_ERROR",
             Self::Http3(..) => "HTTP3_ERROR",
@@ -221,7 +225,10 @@ impl Error {
 
     /// Check if this is a TLS error.
     pub fn is_tls_error(&self) -> bool {
-        matches!(self.kind(), Self::Tls(_) | Self::TlsStack(_))
+        matches!(
+            self.kind(),
+            Self::Tls(_) | Self::Certificate(..) | Self::TlsStack(_)
+        )
     }
 
     /// Check if this is a connection error: the host did not resolve or the connection failed.
@@ -245,6 +252,7 @@ impl Error {
             Self::Dns(..)
                 | Self::ConnectionFailed(..)
                 | Self::Tls(_)
+                | Self::Certificate(..)
                 | Self::TlsStack(_)
                 | Self::Proxy(..)
         )
@@ -261,6 +269,7 @@ impl Error {
                 Self::Dns(..)
                     | Self::ConnectionFailed(..)
                     | Self::Tls(_)
+                    | Self::Certificate(..)
                     | Self::TlsStack(_)
                     | Self::Io(_)
                     | Self::Timeout

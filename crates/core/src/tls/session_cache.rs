@@ -7,50 +7,27 @@ use btls::ssl::{SslSession, SslVersion};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::util::GrowingLru;
+
 const MAX_SESSIONS_PER_KEY: usize = 2;
 
-const MAX_KEYS: usize = 2000;
+const MAX_KEYS: usize = 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionCacheExport {
     pub sessions: HashMap<String, String>,
 }
 
-struct Entry {
-    sessions: VecDeque<SslSession>,
-    last_used: u64,
-}
+type Entry = VecDeque<SslSession>;
 
-#[derive(Default)]
 struct Inner {
-    map: HashMap<String, Entry>,
-    clock: u64,
+    map: GrowingLru<String, Entry>,
 }
 
-impl Inner {
-    fn tick(&mut self) -> u64 {
-        self.clock += 1;
-        self.clock
-    }
-
-    fn make_room(&mut self) {
-        if self.map.len() < MAX_KEYS {
-            return;
-        }
-        let now = unix_now();
-        self.map.retain(|_, entry| {
-            entry.sessions.retain(|s| !expired(s, now));
-            !entry.sessions.is_empty()
-        });
-        if self.map.len() >= MAX_KEYS {
-            let oldest = self
-                .map
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(key, _)| key.clone());
-            if let Some(key) = oldest {
-                self.map.remove(&key);
-            }
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            map: GrowingLru::new(MAX_KEYS),
         }
     }
 }
@@ -122,37 +99,28 @@ impl SessionCache {
 
     pub fn insert(&self, key: &str, session: SslSession) {
         let mut inner = crate::util::lock_recover(&self.inner);
-        if !inner.map.contains_key(key) {
-            inner.make_room();
-        }
-        let now = inner.tick();
-        let entry = inner.map.entry(key.to_string()).or_insert_with(|| Entry {
-            sessions: VecDeque::new(),
-            last_used: now,
-        });
-        entry.last_used = now;
-        entry.sessions.push_back(session);
-        while entry.sessions.len() > MAX_SESSIONS_PER_KEY {
-            entry.sessions.pop_front();
+        if let Some(sessions) = inner.map.get_mut(key) {
+            sessions.push_back(session);
+            while sessions.len() > MAX_SESSIONS_PER_KEY {
+                sessions.pop_front();
+            }
+        } else {
+            inner.map.put(key.to_string(), VecDeque::from([session]));
         }
     }
 
     pub fn take(&self, key: &str) -> Option<SslSession> {
         let mut inner = crate::util::lock_recover(&self.inner);
-        let now = inner.tick();
-        let entry = inner.map.get_mut(key)?;
+        let sessions = inner.map.get_mut(key)?;
         let unix = unix_now();
-        entry.sessions.retain(|s| !expired(s, unix));
-        entry.last_used = now;
-        let session = match entry.sessions.back() {
-            Some(newest) if newest.protocol_version() == SslVersion::TLS1_3 => {
-                entry.sessions.pop_back()
-            }
+        sessions.retain(|s| !expired(s, unix));
+        let session = match sessions.back() {
+            Some(newest) if newest.protocol_version() == SslVersion::TLS1_3 => sessions.pop_back(),
             Some(newest) => Some(newest.clone()),
             None => None,
         };
-        if entry.sessions.is_empty() {
-            inner.map.remove(key);
+        if sessions.is_empty() {
+            inner.map.pop(key);
         }
         session
     }
@@ -163,8 +131,8 @@ impl SessionCache {
         let sessions = inner
             .map
             .iter()
-            .filter_map(|(key, entry)| {
-                let der = entry.sessions.back()?.to_der().ok()?;
+            .filter_map(|(key, sessions)| {
+                let der = sessions.back()?.to_der().ok()?;
                 Some((key.clone(), engine.encode(der)))
             })
             .collect();
@@ -181,17 +149,7 @@ impl SessionCache {
             let Ok(session) = SslSession::from_der(&der) else {
                 continue;
             };
-            if !inner.map.contains_key(key) {
-                inner.make_room();
-            }
-            let now = inner.tick();
-            inner.map.insert(
-                key.clone(),
-                Entry {
-                    sessions: VecDeque::from([session]),
-                    last_used: now,
-                },
-            );
+            inner.map.put(key.clone(), VecDeque::from([session]));
         }
     }
 }

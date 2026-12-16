@@ -18,7 +18,26 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
+  prior:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      run_id: ${{ steps.find.outputs.run_id }}
+    steps:
+      - id: find
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=$(gh run list -R "$GITHUB_REPOSITORY" --workflow release.yml --commit "$GITHUB_SHA" \
+            --status success --json databaseId,headBranch \
+            --jq '[.[] | select(.headBranch | startswith("release/"))][0].databaseId // empty')
+          echo "run_id=$id" >> "$GITHUB_OUTPUT"
+
   licenses:
+    needs: prior
+    if: needs.prior.outputs.run_id == ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -72,6 +91,8 @@ jobs:
           path: notices/r/THIRD-PARTY-LICENSES.md
 
   build-node-windows:
+    needs: prior
+    if: needs.prior.outputs.run_id == ''
     strategy:
       matrix:
         include:
@@ -91,11 +112,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.triple }}
-
-      - name: Install Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: stable
 
       - uses: ./.github/actions/setup-windows
         with:
@@ -117,6 +133,8 @@ jobs:
           path: crates/node/koon.win32-${{ matrix.arch }}-msvc.node
 
   build-node-linux:
+    needs: prior
+    if: needs.prior.outputs.run_id == ''
     strategy:
       matrix:
         include:
@@ -135,7 +153,7 @@ jobs:
       - name: Build
         uses: ./.github/actions/build-manylinux
         with:
-          args: -p koon-node
+          args: --release -p koon-node
 
       - name: Rename node binary
         run: cp target/release/libkoon_node.so "crates/node/koon.linux-${{ matrix.arch }}-gnu.node"
@@ -147,8 +165,12 @@ jobs:
           path: crates/node/koon.linux-${{ matrix.arch }}-gnu.node
 
   build-linux-musl:
+    needs: prior
+    if: needs.prior.outputs.run_id == ''
     strategy:
       matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        what: [node, cli]
         include:
           - runner: ubuntu-latest
             triple: x86_64-unknown-linux-musl
@@ -165,29 +187,39 @@ jobs:
       - name: cargo build in Alpine
         run: |
           docker run --rm -v "$PWD":/io -w /io rust:1-alpine sh -euc '
-            apk add -q clang-dev cmake make g++ go perl linux-headers git
-            RUSTFLAGS="-C target-feature=-crt-static" cargo build --release -p koon-node
-            cargo build --release -p koon-cli --target ${{ matrix.triple }}
+            apk add -q cmake make g++ perl linux-headers git
+            if [ "${{ matrix.what }}" = node ]; then
+              RUSTFLAGS="-C target-feature=-crt-static" cargo build --release -p koon-node
+            else
+              cargo build --profile release-cli -p koon-cli --target ${{ matrix.triple }}
+            fi
           '
 
       - name: Rename binaries
         run: |
-          cp target/release/libkoon_node.so "crates/node/koon.linux-${{ matrix.arch }}-musl.node"
-          cp target/${{ matrix.triple }}/release/koon "koon-linux-${{ matrix.arch }}-musl"
+          if [ "${{ matrix.what }}" = node ]; then
+            cp target/release/libkoon_node.so "crates/node/koon.linux-${{ matrix.arch }}-musl.node"
+          else
+            cp target/${{ matrix.triple }}/release-cli/koon "koon-linux-${{ matrix.arch }}-musl"
+          fi
 
       - name: Upload node artifact
+        if: matrix.what == 'node'
         uses: actions/upload-artifact@v7
         with:
           name: node-${{ matrix.triple }}
           path: crates/node/koon.linux-${{ matrix.arch }}-musl.node
 
       - name: Upload CLI artifact
+        if: matrix.what == 'cli'
         uses: actions/upload-artifact@v7
         with:
           name: cli-${{ matrix.triple }}
           path: koon-linux-${{ matrix.arch }}-musl
 
   build-node-macos-arm64:
+    needs: prior
+    if: needs.prior.outputs.run_id == ''
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -198,11 +230,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
-
-      - name: Install Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: stable
 
       - name: Build
         run: cargo build --release -p koon-node --target aarch64-apple-darwin
@@ -219,6 +246,8 @@ jobs:
           path: crates/node/koon.darwin-arm64.node
 
   build-node-macos-x64:
+    needs: prior
+    if: needs.prior.outputs.run_id == ''
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -229,11 +258,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-apple-darwin
-
-      - name: Install Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: stable
 
       - name: Build
         run: cargo build --release -p koon-node --target x86_64-apple-darwin
@@ -253,6 +277,8 @@ jobs:
     needs: licenses
     strategy:
       matrix:
+        runner: [windows-latest, windows-11-arm]
+        kind: [abi3, free-threaded]
         include:
           - runner: windows-latest
             triple: x86_64-pc-windows-msvc
@@ -276,32 +302,32 @@ jobs:
         with:
           arch: ${{ matrix.arch }}
 
-      - name: Install Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: stable
-
       - uses: actions/setup-python@v7
+        if: matrix.kind == 'free-threaded'
         id: py314t
         with:
           python-version: "3.14t"
 
       - uses: actions/setup-python@v7
+        if: matrix.kind == 'free-threaded'
         id: py315t
         with:
           python-version: "3.15t"
 
       - uses: actions/setup-python@v7
+        if: matrix.kind == 'abi3'
         with:
           python-version: "3.11"
 
       - name: Build wheels
+        if: matrix.kind == 'abi3'
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.triple }}
           args: --release --out dist --find-interpreter --manifest-path crates/python/Cargo.toml
 
       - name: Build free-threaded wheels
+        if: matrix.kind == 'free-threaded'
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.triple }}
@@ -310,7 +336,7 @@ jobs:
       - name: Upload wheels
         uses: actions/upload-artifact@v7
         with:
-          name: wheels-${{ matrix.triple }}
+          name: wheels-${{ matrix.triple }}-${{ matrix.kind }}
           path: dist/*.whl
 
   build-python-linux:
@@ -321,22 +347,18 @@ jobs:
           - runner: ubuntu-latest
             target: x86_64
             triple: x86_64-unknown-linux-gnu
-            go-arch: amd64
             manylinux: auto
           - runner: ubuntu-24.04-arm
             target: aarch64
             triple: aarch64-unknown-linux-gnu
-            go-arch: arm64
             manylinux: auto
           - runner: ubuntu-latest
             target: x86_64-unknown-linux-musl
             triple: x86_64-unknown-linux-musl
-            go-arch: amd64
             manylinux: musllinux_1_2
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             triple: aarch64-unknown-linux-musl
-            go-arch: arm64
             manylinux: musllinux_1_2
     runs-on: ${{ matrix.runner }}
     steps:
@@ -355,17 +377,6 @@ jobs:
         with:
           target: ${{ matrix.target }}
           args: --release --out dist --find-interpreter --manifest-path crates/python/Cargo.toml
-          before-script-linux: |
-            if command -v yum &>/dev/null; then
-              yum install -y llvm-toolset-7.0-clang-devel || yum install -y clang-devel || true
-              source /opt/rh/llvm-toolset-7.0/enable 2>/dev/null || true
-            elif command -v apt-get &>/dev/null; then
-              apt-get update && apt-get install -y libclang-dev
-            elif command -v apk &>/dev/null; then
-              apk add -q clang-dev
-            fi
-            curl -sL https://go.dev/dl/go1.24.1.linux-${{ matrix.go-arch }}.tar.gz | tar -C /usr/local -xzf -
-            export PATH=$PATH:/usr/local/go/bin
           manylinux: ${{ matrix.manylinux }}
 
       - name: Upload wheels
@@ -387,11 +398,6 @@ jobs:
         with:
           name: licenses-python
           path: crates/python/python/koon/
-
-      - name: Install Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: stable
 
       - uses: actions/setup-python@v7
         id: py314t
@@ -439,11 +445,6 @@ jobs:
           name: licenses-python
           path: crates/python/python/koon/
 
-      - name: Install Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: stable
-
       - uses: actions/setup-python@v7
         id: py314t
         with:
@@ -477,6 +478,8 @@ jobs:
           path: dist/*.whl
 
   build-cli-windows:
+    needs: prior
+    if: needs.prior.outputs.run_id == ''
     strategy:
       matrix:
         include:
@@ -497,21 +500,16 @@ jobs:
         with:
           targets: ${{ matrix.triple }}
 
-      - name: Install Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: stable
-
       - uses: ./.github/actions/setup-windows
         with:
           arch: ${{ matrix.arch }}
 
       - name: Build
-        run: cargo build --release -p koon-cli --target ${{ matrix.triple }}
+        run: cargo build --profile release-cli -p koon-cli --target ${{ matrix.triple }}
 
       - name: Rename CLI binary
         shell: bash
-        run: cp "target/${{ matrix.triple }}/release/koon.exe" koon-windows-${{ matrix.arch }}.exe
+        run: cp "target/${{ matrix.triple }}/release-cli/koon.exe" koon-windows-${{ matrix.arch }}.exe
 
       - name: Upload CLI artifact
         uses: actions/upload-artifact@v7
@@ -520,6 +518,8 @@ jobs:
           path: koon-windows-${{ matrix.arch }}.exe
 
   build-cli-linux:
+    needs: prior
+    if: needs.prior.outputs.run_id == ''
     strategy:
       matrix:
         include:
@@ -538,10 +538,10 @@ jobs:
       - name: Build
         uses: ./.github/actions/build-manylinux
         with:
-          args: -p koon-cli
+          args: --profile release-cli -p koon-cli
 
       - name: Rename CLI binary
-        run: cp target/release/koon "koon-linux-${{ matrix.arch }}"
+        run: cp target/release-cli/koon "koon-linux-${{ matrix.arch }}"
 
       - name: Upload CLI artifact
         uses: actions/upload-artifact@v7
@@ -550,6 +550,8 @@ jobs:
           path: koon-linux-${{ matrix.arch }}
 
   build-cli-macos-arm64:
+    needs: prior
+    if: needs.prior.outputs.run_id == ''
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -561,16 +563,11 @@ jobs:
         with:
           targets: aarch64-apple-darwin
 
-      - name: Install Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: stable
-
       - name: Build
-        run: cargo build --release -p koon-cli --target aarch64-apple-darwin
+        run: cargo build --profile release-cli -p koon-cli --target aarch64-apple-darwin
 
       - name: Rename CLI binary
-        run: cp "target/aarch64-apple-darwin/release/koon" koon-macos-arm64
+        run: cp "target/aarch64-apple-darwin/release-cli/koon" koon-macos-arm64
 
       - name: Upload CLI artifact
         uses: actions/upload-artifact@v7
@@ -579,6 +576,8 @@ jobs:
           path: koon-macos-arm64
 
   build-cli-macos-x64:
+    needs: prior
+    if: needs.prior.outputs.run_id == ''
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -590,16 +589,11 @@ jobs:
         with:
           targets: x86_64-apple-darwin
 
-      - name: Install Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: stable
-
       - name: Build
-        run: cargo build --release -p koon-cli --target x86_64-apple-darwin
+        run: cargo build --profile release-cli -p koon-cli --target x86_64-apple-darwin
 
       - name: Rename CLI binary
-        run: cp "target/x86_64-apple-darwin/release/koon" koon-macos-x64
+        run: cp "target/x86_64-apple-darwin/release-cli/koon" koon-macos-x64
 
       - name: Upload CLI artifact
         uses: actions/upload-artifact@v7
@@ -626,11 +620,6 @@ jobs:
         with:
           targets: x86_64-pc-windows-gnu
 
-      - name: Install Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: stable
-
       - name: Install NASM
         uses: ilammy/setup-nasm@v1
         with:
@@ -648,6 +637,8 @@ jobs:
 
       - name: Build the binary package
         shell: bash
+        env:
+          KOON_R_SKIP_DOCUMENT: "1"
         run: |
           (cd crates/r && Rscript bootstrap.R)
           R CMD build crates/r
@@ -676,11 +667,6 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: stable
-
       - uses: r-lib/actions/setup-r@v2
         with:
           r-version: release
@@ -691,6 +677,8 @@ jobs:
         run: Rscript -e 'install.packages(c("knitr", "rmarkdown"), repos = "https://cloud.r-project.org")'
 
       - name: Build the binary package
+        env:
+          KOON_R_SKIP_DOCUMENT: "1"
         run: |
           (cd crates/r && Rscript bootstrap.R)
           R CMD build crates/r
@@ -703,6 +691,8 @@ jobs:
           path: koon_*.tgz
 
   sdist:
+    needs: prior
+    if: needs.prior.outputs.run_id == ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -799,12 +789,15 @@ jobs:
         run: ONLY=python bash .github/smoke/run.sh artifacts ${{ matrix.node }} '${{ matrix.wheel }}' ${{ matrix.cli }}
 
   publish-npm:
-    needs: [licenses, build-node-windows, build-node-linux, build-linux-musl, build-node-macos-arm64, build-node-macos-x64, smoke]
+    needs: [prior, licenses, build-node-windows, build-node-linux, build-linux-musl, build-node-macos-arm64, build-node-macos-x64, smoke]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: >-
+      !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') &&
+      (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
     permissions:
       id-token: write
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -824,6 +817,8 @@ jobs:
       - name: Download node artifacts
         uses: actions/download-artifact@v8
         with:
+          run-id: ${{ needs.prior.outputs.run_id || github.run_id }}
+          github-token: ${{ github.token }}
           pattern: node-*
           path: artifacts/
           merge-multiple: true
@@ -834,6 +829,8 @@ jobs:
       - name: Download license notices
         uses: actions/download-artifact@v8
         with:
+          run-id: ${{ needs.prior.outputs.run_id || github.run_id }}
+          github-token: ${{ github.token }}
           name: licenses-node
           path: notices/
 
@@ -867,17 +864,22 @@ jobs:
         working-directory: crates/node
 
   publish-pypi:
-    needs: [build-python-windows, build-python-linux, build-python-macos-arm64, build-python-macos-x64, sdist, smoke]
+    needs: [prior, build-python-windows, build-python-linux, build-python-macos-arm64, build-python-macos-x64, sdist, smoke]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: >-
+      !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') &&
+      (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
     environment: pypi
     permissions:
       id-token: write
       contents: read
+      actions: read
     steps:
       - name: Download wheel artifacts
         uses: actions/download-artifact@v8
         with:
+          run-id: ${{ needs.prior.outputs.run_id || github.run_id }}
+          github-token: ${{ github.token }}
           pattern: wheels-*
           path: dist/
           merge-multiple: true
@@ -885,6 +887,8 @@ jobs:
       - name: Download sdist
         uses: actions/download-artifact@v8
         with:
+          run-id: ${{ needs.prior.outputs.run_id || github.run_id }}
+          github-token: ${{ github.token }}
           name: sdist
           path: dist/
 
@@ -898,11 +902,14 @@ jobs:
           skip-existing: true
 
   publish-github:
-    needs: [licenses, build-node-windows, build-node-linux, build-linux-musl, build-node-macos-arm64, build-node-macos-x64, build-python-windows, build-python-linux, build-python-macos-arm64, build-python-macos-x64, build-cli-windows, build-cli-linux, build-cli-macos-arm64, build-cli-macos-x64, build-r-windows, build-r-macos, sdist, smoke]
+    needs: [prior, licenses, build-node-windows, build-node-linux, build-linux-musl, build-node-macos-arm64, build-node-macos-x64, build-python-windows, build-python-linux, build-python-macos-arm64, build-python-macos-x64, build-cli-windows, build-cli-linux, build-cli-macos-arm64, build-cli-macos-x64, build-r-windows, build-r-macos, sdist, smoke]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: >-
+      !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') &&
+      (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -911,6 +918,8 @@ jobs:
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
+          run-id: ${{ needs.prior.outputs.run_id || github.run_id }}
+          github-token: ${{ github.token }}
           path: artifacts/
 
       - name: Collect release files

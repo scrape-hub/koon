@@ -90,21 +90,6 @@ def caller_headers(
     return list(merged.values())
 
 
-def response_headers(
-    headers: Iterable[tuple[str, str]], decoded: bool
-) -> list[tuple[str, str]]:
-    """The response headers for the library. koon decodes the body; when it
-    did, Content-Encoding and Content-Length (which describe the encoded
-    body) are left out, so the library does not decode the body again."""
-    if not decoded:
-        return list(headers)
-    return [
-        (name, value)
-        for name, value in headers
-        if name.lower() not in ("content-encoding", "content-length")
-    ]
-
-
 def http_version(version: str) -> str:
     """koon's HTTP version ("HTTP/1.1", "h2", "h3") as the libraries name it."""
     return _HTTP_VERSIONS.get(version, version)

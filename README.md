@@ -27,10 +27,10 @@ pip install "koon[requests]"   # with the requests adapter's dependency
 **R**
 ```r
 # Windows, or macOS on Apple silicon, with R 4.6: the prebuilt package of the release
-install.packages("https://github.com/scrape-hub/koon/releases/download/v2.3.0/koon_2.3.0.zip", repos = NULL)  # Windows
-install.packages("https://github.com/scrape-hub/koon/releases/download/v2.3.0/koon_2.3.0.tgz", repos = NULL)  # macOS
+install.packages("https://github.com/scrape-hub/koon/releases/download/v2.4.0/koon_2.4.0.zip", repos = NULL)  # Windows
+install.packages("https://github.com/scrape-hub/koon/releases/download/v2.4.0/koon_2.4.0.tgz", repos = NULL)  # macOS
 
-# Other platforms and R versions build from source: Rust 1.85+ and CMake, on Windows
+# Other platforms and R versions build from source: Rust 1.95+ and CMake, on Windows
 # also Rtools and `rustup target add x86_64-pc-windows-gnu`
 remotes::install_github("scrape-hub/koon", subdir = "crates/r")
 ```
@@ -128,32 +128,34 @@ With `geoip` koon finds the country itself: before the first request through a p
 
 ## Supported browsers
 
+<!-- BEGIN GENERATED profiles -->
 | Browser | Versions | Platforms | Profiles |
 |---------|----------|-----------|----------|
 | Chrome | 131-159 | Windows, macOS, Linux, Android | 116 |
-| Firefox | 135-161 | Windows, macOS, Linux, Android | 108 |
+| Firefox | 135-162 | Windows, macOS, Linux, Android | 112 |
 | Safari | 15.6-27.0 | macOS, iOS | 41 |
-| Edge | 131-158 | Windows, macOS, Android | 84 |
-| Opera | 124-141 | Windows, macOS, Linux | 54 |
-| Opera Mobile | 102 | Android | 1 |
-| Brave | 153-158 (1.95 to 1.100) | Windows, macOS, Linux, Android | 24 |
-| Samsung Internet | 29-30 | Android | 2 |
+| Edge | 131-159 | Windows, macOS, Android | 87 |
+| Opera | 124-142 | Windows, macOS, Linux | 57 |
+| Opera Mobile | 102, 104 | Android | 2 |
+| Brave | 153-159 (1.95 to 1.101) | Windows, macOS, Linux, Android | 28 |
+| Samsung Internet | 29-31 | Android | 3 |
 | OkHttp | 4, 5 | Android | 2 |
 
-**432 profiles** total. `koon --list-browsers`, `Koon.browsers()` (Node), `koon.browsers()` (Python) and `koon_browsers()` (R) list them all.
+**448 profiles** total. `koon --list-browsers`, `Koon.browsers()` (Node), `koon.browsers()` (Python) and `koon_browsers()` (R) list them all.
+<!-- END GENERATED profiles -->
 
 ### Profile naming
 
-Format: `{browser}{version}{-os}`. All parts but the browser name are optional, dash included (`chrome154-macos` or `chrome154macos`). Omit the version for the latest of any browser. Without an OS, desktop browsers take the host's system (Windows on Windows, Linux elsewhere) except Edge (Windows, it has no Linux profile) and Safari (macOS); Brave is named by the Chromium version it reports (`brave158` = Brave 1.100).
+Format: `{browser}{version}{-os}`. All parts but the browser name are optional, dash included (`chrome154-macos` or `chrome154macos`). Omit the version for the latest of any browser. Without an OS, desktop browsers take the host's system (Windows on Windows, Linux elsewhere) except Edge (Windows, it has no Linux profile) and Safari (macOS); Brave is named by the Chromium version it reports (`brave159` = Brave 1.101).
 
 | Browser | Example profiles |
 |---------|-------------------|
 | Chrome, Firefox, Opera | `chrome159`, `-windows`, `-macos`, `-linux` |
-| Edge, Brave | `edge158`, `-windows`, `-macos` (Brave also `-linux`) |
+| Edge, Brave | `edge159`, `-windows`, `-macos` (Brave also `-linux`) |
 | Safari | `safari270-macos` |
-| Chrome/Firefox/Edge/Brave Mobile (Android) | `chrome-mobile159`, `firefox-mobile161`, `edge-mobile158`, `brave-mobile158` |
+| Chrome/Firefox/Edge/Brave Mobile (Android) | `chrome-mobile159`, `firefox-mobile162`, `edge-mobile159`, `brave-mobile159` |
 | Safari Mobile (iOS) | `safari-mobile270` |
-| Samsung Internet, Opera Mobile (Android) | `samsung30`, `opera-mobile102` |
+| Samsung Internet, Opera Mobile (Android) | `samsung31`, `opera-mobile104` |
 | OkHttp | `okhttp4`, `okhttp5` (`-android` suffix optional) |
 
 Safari's fingerprint follows the OS, not the Safari version: each profile reproduces the real Safari shipped with the macOS/iOS release in the table above (iOS 26 also reports a frozen OS version in its User-Agent, as real iPhones do). HTTP/3 uses Alt-Svc and, on a few releases, only the DNS HTTPS record; Safari never sends ECH.
@@ -663,14 +665,16 @@ koon --list-browsers
 koon --export-profile chrome
 
 # Start MITM proxy (--allow-non-loopback to bind a non-loopback address, then
-# consider --auth; --max-connections caps concurrent connections, default 512)
+# consider --auth; --max-connections caps concurrent connections, default 512).
+# Credentials can come from KOON_PROXY_AUTH instead of --auth, and an upstream proxy's
+# from KOON_PROXY instead of --proxy: a command line is listed for other users of the machine
 koon proxy --browser chrome --listen 127.0.0.1:8080
-koon proxy --listen 0.0.0.0:8080 --allow-non-loopback --auth user:pass --max-connections 200
+KOON_PROXY_AUTH=user:pass koon proxy --listen 0.0.0.0:8080 --allow-non-loopback --max-connections 200
 
 # Check that koon still sends the real browsers' fingerprints (exit code 20 on a mismatch)
 koon verify
 koon verify -b firefox154-windows chrome-mobile --json
-koon verify --proxy http://user:pass@proxy.example:8080
+KOON_PROXY=http://user:pass@proxy.example:8080 koon verify
 ```
 
 curl's `-L`, `-s`, `-S` and `--compressed` are accepted and change nothing, so
@@ -891,7 +895,7 @@ Key dependencies:
 Only needed if you want to build koon yourself instead of using the published packages.
 
 **Requirements:**
-- Rust 1.85+ (1.88+ for the Node.js addon)
+- Rust 1.95+
 - CMake
 - NASM on Windows x64 (or `BORING_BSSL_NO_ASM=1` for BoringSSL's slower portable C)
 - C compiler: MSVC (Windows), GCC or Clang (Linux/macOS)

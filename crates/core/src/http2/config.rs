@@ -90,9 +90,21 @@ pub struct Http2Config {
 
     /// With [`write_frames_individually`](Self::write_frames_individually): the first DATA frame of
     /// a request body shares the record of the request's HEADERS (OkHttp flushes the HEADERS of a
-    /// request with a body only with the body).
+    /// request with a body only with the body). With [`write_data_by_read`](Self::write_data_by_read):
+    /// the first read of the body goes out with the HEADERS (Safari on iOS).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub write_data_with_headers: bool,
+
+    /// How the DATA frames of a request body are cut: browsers end frames where their reads of the
+    /// body end.
+    #[serde(default, skip_serializing_if = "DataFraming::is_standard")]
+    pub data_framing: DataFraming,
+
+    /// Unless [`write_frames_individually`](Self::write_frames_individually): the DATA frames of
+    /// each read of a request body ([`DataFraming::Blocks`]) go out with one write call and fill
+    /// whole TLS records, apart from the frames before them (Safari).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub write_data_by_read: bool,
 
     /// Largest payload of the HEADERS and CONTINUATION frames a request's header block is split
     /// into, when the server allows larger frames. `None`: the server's SETTINGS_MAX_FRAME_SIZE.
@@ -152,6 +164,45 @@ pub struct WindowUpdateRule {
     /// (or after the window opened).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interval_ms: Option<u64>,
+}
+
+/// How a client cuts the DATA frames of a request body.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
+pub enum DataFraming {
+    /// Frames as large as the server's SETTINGS_MAX_FRAME_SIZE and the flow control windows allow.
+    #[default]
+    Standard,
+    /// The body is read in blocks of `read` bytes; a frame carries at most `frame` bytes and never
+    /// crosses the end of a block. Chromium: 16375 and 16375; Safari: 131072 and 16374.
+    Blocks {
+        /// Bytes per read of the body.
+        read: u32,
+        /// Largest frame payload.
+        frame: u32,
+    },
+    /// Firefox's request writer: the request head and body pass a 32768-byte buffer in write rounds
+    /// of whole `chunk + 8` blocks (the first round of a stream on a busy connection 2048 bytes);
+    /// a frame carries at most `chunk` bytes (16000) and ends with its round or the buffer.
+    Necko {
+        /// Largest frame payload.
+        chunk: u32,
+    },
+    /// OkHttp's `FramingSink` behind Okio buffers of `segment`-byte segments (8192): of each piece
+    /// of body, the whole segments go out first and the rest after them, in frames as large as the
+    /// server allows. Written frame by frame, Okio writes segment by segment: a frame's header goes
+    /// out with the bytes after it up to where a segment of the body ends.
+    Okio {
+        /// Bytes per segment.
+        segment: u32,
+    },
+}
+
+impl DataFraming {
+    fn is_standard(&self) -> bool {
+        *self == DataFraming::Standard
+    }
 }
 
 /// HPACK encoder that request header blocks follow.
@@ -289,6 +340,8 @@ impl Default for Http2Config {
             write_frames_individually: false,
             write_preface_alone: false,
             write_data_with_headers: false,
+            data_framing: DataFraming::Standard,
+            write_data_by_read: false,
             max_header_frame_size: None,
             ping: None,
             goaway_on_close: true,

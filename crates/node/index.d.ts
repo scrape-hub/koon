@@ -1002,6 +1002,7 @@ export interface KoonFetch {
  */
 export function koonFetch(options?: KoonOptions | Koon): KoonFetch;
 
+
 /**
  * `KoonResponse.blockedBy` for a response whose body the caller reads: a `Response` from
  * `koonFetch()` or a `KoonStreamingResponse`. `body` is the decoded body as read (`text()`,

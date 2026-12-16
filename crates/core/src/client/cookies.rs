@@ -42,7 +42,11 @@ impl Client {
         &self,
         cookies: impl Iterator<Item = Result<Cookie, (String, String)>>,
     ) -> Result<Vec<SkippedCookie>, Error> {
-        let jar = self.cookie_jar.as_ref().ok_or(Error::CookieJarDisabled)?;
+        let jar = self
+            .session
+            .cookie_jar
+            .as_ref()
+            .ok_or(Error::CookieJarDisabled)?;
 
         let mut valid = Vec::new();
         let mut skipped = Vec::new();
@@ -72,7 +76,7 @@ impl Client {
     /// Returns an empty `Vec` if the cookie jar is disabled, same as an empty jar: there's nothing
     /// to export either way.
     pub fn cookies(&self) -> Vec<Cookie> {
-        match &self.cookie_jar {
+        match &self.session.cookie_jar {
             Some(jar) => crate::util::lock_recover(jar).live_cookies().to_vec(),
             None => Vec::new(),
         }
@@ -81,7 +85,7 @@ impl Client {
     /// [`cookies`](Self::cookies) in the Playwright/CDP shape: domain cookies with a leading dot,
     /// host-only cookies without, `expires` in Unix seconds (`-1` for session cookies).
     pub fn cookie_params(&self) -> Vec<CookieParams> {
-        match &self.cookie_jar {
+        match &self.session.cookie_jar {
             Some(jar) => crate::util::lock_recover(jar)
                 .live_cookies()
                 .iter()

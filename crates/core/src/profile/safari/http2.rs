@@ -1,5 +1,5 @@
 use crate::http2::config::{
-    HeaderCompression, HeadersPriority, Http2Config, PseudoHeader, SettingId,
+    DataFraming, HeaderCompression, HeadersPriority, Http2Config, PseudoHeader, SettingId,
 };
 
 use super::{Release, Stack};
@@ -9,6 +9,7 @@ pub(super) fn safari_http2(release: Release, ios: bool) -> Http2Config {
         enable_push: release.http2_enable_push.then_some(false),
         max_concurrent_streams: Some(100),
         header_compression: Some(HeaderCompression::Safari),
+        write_data_by_read: true,
         ..Http2Config::default()
     };
     match release.http {
@@ -30,6 +31,7 @@ pub(super) fn safari_http2(release: Release, ios: bool) -> Http2Config {
                 ],
                 settings_order,
                 headers_priority: Some(HeadersPriority::SafariSonoma),
+                data_framing: DataFraming::Standard,
                 ..base
             }
         }
@@ -57,6 +59,11 @@ pub(super) fn safari_http2(release: Release, ios: bool) -> Http2Config {
                 enable_connect_protocol: release.connect_protocol.then_some(true),
                 headers_priority: (release.http == Stack::Sequoia)
                     .then_some(HeadersPriority::SafariSequoia),
+                data_framing: DataFraming::Blocks {
+                    read: 131_072,
+                    frame: 16_374,
+                },
+                write_data_with_headers: ios,
                 ..base
             }
         }

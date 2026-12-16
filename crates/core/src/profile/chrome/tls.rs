@@ -1,6 +1,10 @@
 use std::borrow::Cow;
 
 use crate::Error;
+use crate::profile::releases::{
+    CHROME_SINCE_MLDSA, CHROME_SINCE_NEW_ALPS, CHROME_SINCE_SIGALGS_GREASE,
+    CHROME_SINCE_SORTED_TRUST_ANCHORS,
+};
 use crate::tls::config::{
     AlpnProtocol, AlpsCodepoint, CertCompression, EchGrease, ExtensionOrder, ServerPaddingGroup,
     ServerPaddingTrial, TlsConfig, TlsVersion, TrustAnchorId, TrustAnchorOrder,
@@ -23,42 +27,26 @@ TLS_RSA_WITH_AES_256_GCM_SHA384:\
 TLS_RSA_WITH_AES_128_CBC_SHA:\
 TLS_RSA_WITH_AES_256_CBC_SHA";
 
-const CHROME_SIGALGS: &str = "\
-ecdsa_secp256r1_sha256:\
-rsa_pss_rsae_sha256:\
-rsa_pkcs1_sha256:\
-ecdsa_secp384r1_sha384:\
-rsa_pss_rsae_sha384:\
-rsa_pkcs1_sha384:\
-rsa_pss_rsae_sha512:\
-rsa_pkcs1_sha512";
+macro_rules! chromium_sigalgs {
+    () => {
+        "ecdsa_secp256r1_sha256:\
+         rsa_pss_rsae_sha256:\
+         rsa_pkcs1_sha256:\
+         ecdsa_secp384r1_sha384:\
+         rsa_pss_rsae_sha384:\
+         rsa_pkcs1_sha384:\
+         rsa_pss_rsae_sha512:\
+         rsa_pkcs1_sha512"
+    };
+}
 
-const CHROME_SIGALGS_MLDSA: &str = "\
-mldsa44:\
-mldsa65:\
-mldsa87:\
-ecdsa_secp256r1_sha256:\
-rsa_pss_rsae_sha256:\
-rsa_pkcs1_sha256:\
-ecdsa_secp384r1_sha384:\
-rsa_pss_rsae_sha384:\
-rsa_pkcs1_sha384:\
-rsa_pss_rsae_sha512:\
-rsa_pkcs1_sha512";
+const CHROME_SIGALGS: &str = chromium_sigalgs!();
 
-const CHROMIUM_MLDSA_VERSION: u32 = 150;
+const CHROME_SIGALGS_MLDSA: &str = concat!("mldsa44:mldsa65:mldsa87:", chromium_sigalgs!());
+
+pub(super) const CHROMIUM_QUIC_SIGALGS: &str = concat!(chromium_sigalgs!(), ":rsa_pkcs1_sha1");
 
 const CHROME_CURVES: &str = "X25519MLKEM768:X25519:P-256:P-384";
-
-pub(super) const CHROME_TRUST_ANCHORS_VERSION: u32 = 152;
-
-const CHROMIUM_SIGALGS_GREASE_VERSION: u32 = 152;
-
-const CHROMIUM_NEW_ALPS_VERSION: u32 = 135;
-
-const CHROMIUM_SORTED_TRUST_ANCHORS_VERSION: u32 = 154;
-
-pub(super) const CHROME_PQC_BANDWIDTH_VERSION: u32 = 151;
 
 const PQC_BANDWIDTH_BYTES: [u16; 6] = [6000, 9000, 12000, 14000, 16000, 0];
 
@@ -132,13 +120,13 @@ pub fn chromium_tls(
     chromium_major: u32,
     trust_anchor_ids: Option<Vec<TrustAnchorId>>,
 ) -> TlsConfig {
-    let sigalgs = if chromium_major >= CHROMIUM_MLDSA_VERSION {
+    let sigalgs = if chromium_major >= CHROME_SINCE_MLDSA {
         CHROME_SIGALGS_MLDSA
     } else {
         CHROME_SIGALGS
     };
     let trust_anchor_order =
-        if trust_anchor_ids.is_some() && chromium_major < CHROMIUM_SORTED_TRUST_ANCHORS_VERSION {
+        if trust_anchor_ids.is_some() && chromium_major < CHROME_SINCE_SORTED_TRUST_ANCHORS {
             TrustAnchorOrder::ShuffledPerClient
         } else {
             TrustAnchorOrder::Listed
@@ -148,7 +136,7 @@ pub fn chromium_tls(
         curves: Cow::Borrowed(CHROME_CURVES),
         sigalgs: Cow::Borrowed(sigalgs),
         alpn: vec![AlpnProtocol::Http2, AlpnProtocol::Http11],
-        alps: Some(if chromium_major >= CHROMIUM_NEW_ALPS_VERSION {
+        alps: Some(if chromium_major >= CHROME_SINCE_NEW_ALPS {
             AlpsCodepoint::New
         } else {
             AlpsCodepoint::Old
@@ -156,7 +144,7 @@ pub fn chromium_tls(
         min_version: TlsVersion::Tls12,
         max_version: TlsVersion::Tls13,
         grease: true,
-        grease_sigalgs: chromium_major >= CHROMIUM_SIGALGS_GREASE_VERSION,
+        grease_sigalgs: chromium_major >= CHROME_SINCE_SIGALGS_GREASE,
         ech_grease: EchGrease::BoringSsl,
         extension_order: ExtensionOrder::Permuted,
         trust_anchor_ids,

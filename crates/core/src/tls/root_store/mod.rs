@@ -1,10 +1,8 @@
-use std::collections::HashSet;
 use std::sync::OnceLock;
 
-use base64::Engine;
-use btls::hash::{MessageDigest, hash};
 use btls::ssl::SslContextBuilder;
 use btls::x509::X509;
+use btls::x509::X509NameRef;
 use btls::x509::store::{X509Store, X509StoreBuilder};
 use btls::x509::verify::X509VerifyFlags;
 
@@ -14,45 +12,53 @@ use crate::Error;
 #[rustfmt::skip]
 mod chrome_root_store;
 
+#[rustfmt::skip]
+mod subject_index;
+
 struct ChromeAnchor {
+    #[expect(dead_code, reason = "the tests check it against the DER")]
     sha256: &'static str,
     trust_anchor_id: &'static [u8],
     stores: u32,
-    der: &'static str,
+    der: &'static [u8],
 }
 
-fn certs() -> &'static [X509] {
-    static CERTS: OnceLock<Vec<X509>> = OnceLock::new();
-    CERTS.get_or_init(|| {
-        let mozilla = webpki_root_certs::TLS_SERVER_ROOT_CERTS;
-        let mozilla_digests: HashSet<String> = mozilla
-            .iter()
-            .map(|der| {
-                let digest =
-                    hash(MessageDigest::sha256(), der.as_ref()).expect("SHA-256 of a certificate");
-                crate::util::hex(&digest)
-            })
-            .collect();
-        let chrome_only = chrome_root_store::ANCHORS
-            .iter()
-            .filter(|anchor| !mozilla_digests.contains(anchor.sha256))
-            .map(|anchor| {
-                let der = base64::engine::general_purpose::STANDARD
-                    .decode(anchor.der)
-                    .expect("embedded Chrome Root Store certificate is base64");
-                X509::from_der(&der).expect("embedded Chrome Root Store certificate parses")
-            });
-        mozilla
-            .iter()
-            .filter_map(|der| X509::from_der(der.as_ref()).ok())
-            .chain(chrome_only)
-            .collect()
-    })
+fn der_of(chrome: bool, index: u16) -> &'static [u8] {
+    if chrome {
+        chrome_root_store::ANCHORS[usize::from(index)].der
+    } else {
+        webpki_root_certs::TLS_SERVER_ROOT_CERTS[usize::from(index)].as_ref()
+    }
+}
+
+fn certs_with_subject(name: &X509NameRef) -> Vec<X509> {
+    let hash = name.canonical_hash();
+    let start = subject_index::SUBJECTS.partition_point(|&(h, ..)| h < hash);
+    let mut found: Vec<(&[u8], X509)> = Vec::new();
+    for &(h, chrome, index) in &subject_index::SUBJECTS[start..] {
+        if h != hash {
+            break;
+        }
+        let der = der_of(chrome, index);
+        if found.iter().any(|(seen, _)| *seen == der) {
+            continue;
+        }
+        if let Ok(cert) = X509::from_der(der)
+            && cert.subject_name().canonical_eq(name)
+        {
+            found.push((der, cert));
+        }
+    }
+    found.into_iter().map(|(_, cert)| cert).collect()
 }
 
 fn build(extra: &[X509]) -> Result<X509Store, Error> {
     let mut builder = X509StoreBuilder::new()?;
-    for cert in certs().iter().chain(extra) {
+    builder.set_subject_lookup(certs_with_subject)?;
+    for cert in extra {
+        for builtin in certs_with_subject(cert.subject_name()) {
+            builder.add_cert(&builtin)?;
+        }
         builder.add_cert(cert)?;
     }
     builder.set_flags(X509VerifyFlags::PARTIAL_CHAIN);

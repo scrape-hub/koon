@@ -6,10 +6,11 @@
 //! `koon_unwrap()` in `R/koon.R` raises it as a classed R condition.
 
 use extendr_api::prelude::*;
+use koon_core::binding::{self, BodyPlan, StreamState};
 use koon_core::options::{Hook, Kind, OptionError, Options, Scope, Target, Value};
 use koon_core::{
-    decode_body_text, parse_method, BrowserProfile, Client, CookieParams, HttpResponse, Multipart,
-    PartitionKey, RequestOptions, WsMessage,
+    decode_body_text, parse_method, BrowserProfile, Client, CookieParams, Multipart,
+    RequestOptions, WsMessage,
 };
 use std::os::raw::{c_int, c_void};
 use std::sync::{mpsc, Arc, OnceLock};
@@ -23,15 +24,15 @@ const INTERRUPT_POLL: Duration = Duration::from_millis(100);
 
 /// Shared tokio runtime for every `Koon` client in this R session.
 ///
-/// Requests are I/O-bound and the R thread drives one at a time, so two
-/// workers suffice (the default would start one per CPU core). It must stay
+/// Requests are I/O-bound and the R thread drives one at a time, so one
+/// worker suffices (the default would start one per CPU core). It must stay
 /// multi-threaded: the `on_redirect` bridge blocks a worker with
 /// `tokio::task::block_in_place`, which a current-thread runtime rejects.
 fn runtime() -> &'static Runtime {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(1)
             .thread_name("koon-r")
             .enable_all()
             .build()
@@ -108,10 +109,44 @@ extern "C" {
     fn R_ToplevelExec(fun: Option<unsafe extern "C" fn(*mut c_void)>, data: *mut c_void) -> c_int;
     fn R_CheckUserInterrupt();
     fn Rf_onintr();
+    fn Rf_allocVector(kind: u32, len: isize) -> *mut c_void;
+    fn R_PreserveObject(object: *mut c_void);
+    fn R_ReleaseObject(object: *mut c_void);
 }
+
+/// R's `RAWSXP`.
+const RAWSXP: u32 = 24;
 
 unsafe extern "C" fn check_user_interrupt(_data: *mut c_void) {
     unsafe { R_CheckUserInterrupt() }
+}
+
+struct RawAlloc {
+    len: usize,
+    vector: *mut c_void,
+}
+
+unsafe extern "C" fn allocate_raw(data: *mut c_void) {
+    let alloc = unsafe { &mut *data.cast::<RawAlloc>() };
+    unsafe {
+        alloc.vector = Rf_allocVector(RAWSXP, alloc.len as isize);
+        R_PreserveObject(alloc.vector);
+    }
+}
+
+/// A raw vector of `len` bytes, or `None` when R cannot allocate it: the error R raises for that
+/// is caught like an interrupt's, not left to jump over Rust frames.
+fn alloc_raw(len: usize) -> Option<Robj> {
+    let mut alloc = RawAlloc {
+        len,
+        vector: std::ptr::null_mut(),
+    };
+    if unsafe { R_ToplevelExec(Some(allocate_raw), (&raw mut alloc).cast()) } == 0 {
+        return None;
+    }
+    let vector = Robj::from_sexp(alloc.vector.cast());
+    unsafe { R_ReleaseObject(alloc.vector) };
+    Some(vector)
 }
 
 /// True if the user pressed Ctrl-C / Esc since the last check.
@@ -401,7 +436,15 @@ fn cookie(index: usize, get: impl Fn(&str) -> RResult<Option<Robj>>) -> RResult<
             .map_err(|_| invalid(name, "TRUE or FALSE"))
     };
     let required = |name: &str| text(name)?.ok_or_else(|| invalid(name, "given"));
-    Ok(CookieParams {
+    let key = get("partitionKey")?;
+    let (site, ancestor) = match key.as_ref().map(List::try_from) {
+        Some(Ok(object)) => (
+            field(&object, "topLevelSite"),
+            field(&object, "hasCrossSiteAncestor"),
+        ),
+        _ => (key, get("_crHasCrossSiteAncestor")?),
+    };
+    Ok(binding::CookieFields {
         name: required("name")?,
         value: required("value")?,
         domain: text("domain")?,
@@ -410,28 +453,19 @@ fn cookie(index: usize, get: impl Fn(&str) -> RResult<Option<Robj>>) -> RResult<
         expires: get("expires")?
             .map_or(Ok(None), |x| Option::<f64>::try_from(&x))
             .map_err(|_| invalid("expires", "a number"))?,
-        http_only: flag("httpOnly")?.unwrap_or(false),
-        secure: flag("secure")?.unwrap_or(false),
+        http_only: flag("httpOnly")?,
+        secure: flag("secure")?,
         same_site: text("sameSite")?,
         host_only: flag("hostOnly")?,
-        partition_key: {
-            let key = get("partitionKey")?;
-            let (site, ancestor) = match key.as_ref().map(List::try_from) {
-                Some(Ok(object)) => (
-                    field(&object, "topLevelSite"),
-                    field(&object, "hasCrossSiteAncestor"),
-                ),
-                _ => (key, get("_crHasCrossSiteAncestor")?),
-            };
-            let site = site
-                .map_or(Ok(None), |x| Option::<String>::try_from(&x))
-                .map_err(|_| invalid("partitionKey", "a string or a list with `topLevelSite`"))?;
-            let ancestor = ancestor
-                .map_or(Ok(None), |x| Option::<bool>::try_from(&x))
-                .map_err(|_| invalid("hasCrossSiteAncestor", "TRUE or FALSE"))?;
-            PartitionKey::from_export(site, ancestor, flag("partitionKeyOpaque")? == Some(true))
-        },
-    })
+        top_level_site: site
+            .map_or(Ok(None), |x| Option::<String>::try_from(&x))
+            .map_err(|_| invalid("partitionKey", "a string or a list with `topLevelSite`"))?,
+        cross_site_ancestor: ancestor
+            .map_or(Ok(None), |x| Option::<bool>::try_from(&x))
+            .map_err(|_| invalid("hasCrossSiteAncestor", "TRUE or FALSE"))?,
+        partition_key_opaque: flag("partitionKeyOpaque")?,
+    }
+    .into())
 }
 
 fn headers_data_frame(headers: &[(String, String)]) -> Robj {
@@ -637,85 +671,78 @@ fn string_or_null(value: Option<&str>) -> Robj {
     value.map_or_else(|| ().into(), Robj::from)
 }
 
-fn response_to_list(resp: HttpResponse) -> List {
-    let content_type = resp
-        .headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-        .map(|(_, v)| v.as_str());
-    let body: Robj = Raw::from_bytes(&resp.body).into();
-    let text = lazy_text(&body, &resp.body, content_type);
-    let content_type = string_or_null(content_type);
-    list!(
-        status = resp.status as i32,
-        status_code = resp.status as i32,
-        ok = (200..300).contains(&resp.status),
-        version = resp.version.as_str(),
-        url = resp.url.as_str(),
-        body = body,
-        text = text,
-        content_type = content_type,
-        headers = headers_data_frame(&resp.headers),
-        request_headers = headers_data_frame(&resp.request_headers),
-        bytes_sent = resp.bytes_sent as f64,
-        bytes_received = resp.bytes_received as f64,
-        tls_resumed = resp.tls_resumed,
-        connection_reused = resp.connection_reused,
-        remote_address = string_or_null(resp.remote_address.as_deref()),
-        blocked_by = string_or_null(resp.blocked_by())
-    )
-}
-
-/// A response on its way to R: its body read by the request task, or left
-/// for the R thread to read into a raw vector of `usize` bytes.
-enum Received {
-    Buffered(koon_core::StreamingResponse, Vec<u8>),
-    Direct(koon_core::StreamingResponse, usize),
-}
-
 /// Reads the body of `response` on the R thread into a raw vector of `len`
 /// bytes, interruptibly; a body shorter than announced is cut to what came.
 fn read_into_raw(
     mut response: koon_core::StreamingResponse,
     len: usize,
 ) -> RResult<(koon_core::StreamingResponse, Robj)> {
-    let mut raw = Robj::alloc_vector(extendr_api::rtype_to_sxp(Rtype::Raw), len);
+    let mut raw = alloc_raw(len).ok_or_else(|| RError::internal("out of memory for the body"))?;
     let mut filled = 0;
-    let mut next_check = Instant::now() + INTERRUPT_POLL;
-    loop {
-        let step = runtime().block_on(async {
-            tokio::select! {
-                chunk = response.next_chunk_by_deadline() => Some(chunk),
-                () = tokio::time::sleep_until(next_check.into()) => None,
-            }
-        });
-        match step {
-            Some(None) => break,
-            Some(Some(chunk)) => {
-                let chunk = chunk?;
-                let out = raw.as_raw_slice_mut().expect("a raw vector");
-                let Some(dst) = out.get_mut(filled..filled + chunk.len()) else {
-                    return Err(RError::internal(
-                        "the body is longer than its Content-Length",
-                    ));
-                };
-                dst.copy_from_slice(&chunk);
-                filled += chunk.len();
-            }
-            None => {}
-        }
-        if Instant::now() >= next_check {
-            if interrupt_pending() {
-                return Err(RError::Interrupt);
-            }
-            next_check = Instant::now() + INTERRUPT_POLL;
-        }
+    let mut interrupts = Interrupts::new();
+    while let Some(chunk) = interrupts.block_on(response.next_chunk_by_deadline())? {
+        let chunk = chunk?;
+        let out = raw.as_raw_slice_mut().expect("a raw vector");
+        let Some(dst) = out.get_mut(filled..filled + chunk.len()) else {
+            return Err(RError::internal(
+                "the body is longer than its Content-Length",
+            ));
+        };
+        dst.copy_from_slice(&chunk);
+        filled += chunk.len();
+        interrupts.check()?;
     }
     if filled < len {
         let head = raw.as_raw_slice().expect("a raw vector")[..filled].to_vec();
         raw = Raw::from_bytes(&head).into();
     }
     Ok((response, raw))
+}
+
+/// Waits for futures on the R thread, which looks for Ctrl-C / Esc every [`INTERRUPT_POLL`] whatever
+/// the future does meanwhile; an interrupted future is dropped.
+struct Interrupts {
+    next_check: Instant,
+}
+
+impl Interrupts {
+    fn new() -> Self {
+        Self {
+            next_check: Instant::now() + INTERRUPT_POLL,
+        }
+    }
+
+    fn block_on<T>(&mut self, fut: impl std::future::Future<Output = T>) -> RResult<T> {
+        let mut fut = std::pin::pin!(fut);
+        loop {
+            let done = runtime().block_on(async {
+                tokio::select! {
+                    output = &mut fut => Some(output),
+                    () = tokio::time::sleep_until(self.next_check.into()) => None,
+                }
+            });
+            if let Some(output) = done {
+                return Ok(output);
+            }
+            self.check()?;
+        }
+    }
+
+    /// The interrupt, if one is pending and the poll interval has passed.
+    fn check(&mut self) -> RResult<()> {
+        if Instant::now() >= self.next_check {
+            if interrupt_pending() {
+                return Err(RError::Interrupt);
+            }
+            self.next_check = Instant::now() + INTERRUPT_POLL;
+        }
+        Ok(())
+    }
+}
+
+/// Waits for `fut` on the R thread, interruptibly (no callbacks).
+fn block_on_interruptible<T>(fut: impl std::future::Future<Output = T>) -> RResult<T> {
+    Interrupts::new().block_on(fut)
 }
 
 /// The response list of a streamed response whose body is `body_robj`, a raw
@@ -1041,25 +1068,7 @@ impl Koon {
         let url = string(&url, "url")?;
         let body = self::body(&body)?;
         let (read, callbacks) = read_options(Scope::Request, &options)?;
-        let received = self.run(read, callbacks, move |client, options| async move {
-            let head = method.as_str() == "HEAD";
-            let mut response = client.send_streaming(method, &url, body, options).await?;
-            if let Some(len) = response.direct_body_len(head) {
-                return Ok(Received::Direct(response, len));
-            }
-            let body = response.collect_decoded().await?;
-            Ok(Received::Buffered(response, body))
-        })?;
-        Ok(match received {
-            Received::Buffered(response, body) => {
-                streamed_to_list(&response, Raw::from_bytes(&body).into(), &body)
-            }
-            Received::Direct(response, len) => {
-                let (response, raw) = read_into_raw(response, len)?;
-                let bytes = raw.as_raw_slice().unwrap_or_default();
-                streamed_to_list(&response, raw.clone(), bytes)
-            }
-        })
+        self.send_for_r(method, url, read, callbacks, move |_, _| body)
     }
 
     /// Send a multipart/form-data POST; `$post_multipart()` in R/koon.R
@@ -1073,10 +1082,13 @@ impl Koon {
         let url = string(&url, "url")?;
         let form = multipart(&fields)?;
         let (read, callbacks) = read_options(Scope::Request, &options)?;
-        let response = self.run(read, callbacks, move |client, options| async move {
-            client.post_multipart(&url, form, options).await
-        })?;
-        Ok(response_to_list(response))
+        self.send_for_r(
+            binding::Method::POST,
+            url,
+            read,
+            callbacks,
+            move |client, options| binding::encode_multipart(client, form, options),
+        )
     }
 
     /// Send a request and return once its head has arrived, the body behind
@@ -1107,8 +1119,7 @@ impl Koon {
     fn websocket(&self, url: Robj, #[default = "NULL"] headers: Robj) -> RResult<KoonWebSocket> {
         let url = string(&url, "url")?;
         let headers = self::headers(&headers, "headers")?;
-        let client = Arc::clone(&self.client);
-        let ws = block_on_r(async move { client.websocket_with_headers(&url, headers).await })?;
+        let ws = block_on_interruptible(self.client.websocket_with_headers(&url, headers))??;
         Ok(KoonWebSocket { ws: Arc::new(ws) })
     }
 
@@ -1170,19 +1181,20 @@ impl Koon {
     /// Every stored cookie as a data frame with Playwright's field names,
     /// which `set_cookies()` takes back.
     fn cookies(&self) -> Robj {
-        let cookies = self.client.cookie_params();
-        let text = |get: fn(&CookieParams) -> Option<&str>| -> Vec<&str> {
+        let cookies: Vec<binding::ExportedCookie> = self
+            .client
+            .cookie_params()
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        let text = |get: fn(&binding::ExportedCookie) -> Option<&str>| -> Vec<&str> {
             cookies.iter().map(|c| get(c).unwrap_or_default()).collect()
         };
         let mut same_site = Strings::new(cookies.len());
         let mut partition_key = Strings::new(cookies.len());
         for (i, c) in cookies.iter().enumerate() {
             same_site.set_elt(i, Rstr::from(c.same_site.clone()));
-            let site = c
-                .partition_key
-                .as_ref()
-                .and_then(PartitionKey::top_level_site);
-            partition_key.set_elt(i, Rstr::from(site.map(String::from)));
+            partition_key.set_elt(i, Rstr::from(c.partition_key.clone()));
         }
         data_frame([
             ("name", text(|c| Some(&c.name)).into()),
@@ -1259,14 +1271,16 @@ impl Koon {
         self.client.close();
     }
 
-    fn shutdown(&self) {
-        runtime().block_on(self.client.shutdown());
+    fn shutdown(&self) -> RResult<()> {
+        block_on_interruptible(self.client.shutdown())
     }
 }
 
 impl Koon {
     /// Run a request built by `send` with `read`'s options and the request's
-    /// callbacks (each falling back to the client's), interruptibly.
+    /// callbacks (each falling back to the client's), interruptibly. Without callbacks the
+    /// request is waited for on the R thread; with them it runs as a task and the R thread runs
+    /// the callbacks.
     fn run<T, Fut>(
         &self,
         read: Options,
@@ -1280,48 +1294,100 @@ impl Koon {
     {
         let mut options = read.request_options();
         let callbacks = callbacks.or(&self.callbacks);
+        if callbacks.is_empty() {
+            return Ok(block_on_interruptible(send(
+                Arc::clone(&self.client),
+                options,
+            ))??);
+        }
         let (tx, rx) = unbounded_channel();
         callbacks.wire(&mut options, &tx);
         drop(tx);
-        let runner = if callbacks.is_empty() {
-            None
-        } else {
-            Some(CallbackRunner {
-                callbacks,
-                runner: callback_runner()?,
-            })
+        let runner = CallbackRunner {
+            callbacks,
+            runner: callback_runner()?,
         };
         let handle = runtime().spawn(send(Arc::clone(&self.client), options));
-        Ok(poll_until_done(handle, rx, runner)??)
+        Ok(poll_until_done(handle, rx, Some(runner))??)
     }
-}
 
-/// Run `future` on the runtime and wait for it on the R thread,
-/// interruptibly (no callbacks).
-fn block_on_r<T: Send + 'static>(
-    future: impl std::future::Future<Output = std::result::Result<T, koon_core::Error>> + Send + 'static,
-) -> RResult<T> {
-    let (tx, rx) = unbounded_channel();
-    drop(tx);
-    Ok(poll_until_done(runtime().spawn(future), rx, None)??)
+    /// A request for R: its body, which `body` makes from the client and the options, is read as
+    /// `plan_body` decides, into R's own memory where that saves holding it twice.
+    fn send_for_r<B: Into<koon_core::Body> + Send + 'static>(
+        &self,
+        method: binding::Method,
+        url: String,
+        read: Options,
+        callbacks: Callbacks,
+        body: impl FnOnce(&Client, &mut RequestOptions) -> B + Send + 'static,
+    ) -> RResult<List> {
+        let (response, plan) =
+            self.run(read, callbacks, move |client, mut options| async move {
+                let body = body(&client, &mut options);
+                let head = method.as_str() == "HEAD";
+                let mut response = client.send_streaming(method, &url, body, options).await?;
+                let plan = binding::plan_body(&mut response, head).await?;
+                Ok((response, plan))
+            })?;
+        Ok(match plan {
+            BodyPlan::Buffered(body) => {
+                streamed_to_list(&response, Raw::from_bytes(&body).into(), &body)
+            }
+            BodyPlan::Direct(len) => {
+                let (response, raw) = read_into_raw(response, len)?;
+                let bytes = raw.as_raw_slice().unwrap_or_default();
+                streamed_to_list(&response, raw.clone(), bytes)
+            }
+            BodyPlan::Encoded {
+                raw: encoded,
+                len,
+                encoding,
+            } => {
+                let mut raw = alloc_raw(len);
+                let decoded = raw.as_mut().is_some_and(|raw| {
+                    let out = raw.as_raw_slice_mut().expect("a raw vector");
+                    koon_core::StreamingResponse::decode_into(&encoding, &encoded, out).is_ok()
+                });
+                match raw.filter(|_| decoded) {
+                    Some(raw) => {
+                        drop(encoded);
+                        let bytes = raw.as_raw_slice().unwrap_or_default();
+                        streamed_to_list(&response, raw.clone(), bytes)
+                    }
+                    None => {
+                        let body = block_on_interruptible(response.decode_collected(encoded))??;
+                        streamed_to_list(&response, Raw::from_bytes(&body).into(), &body)
+                    }
+                }
+            }
+        })
+    }
 }
 
 /// The fields of `$post_multipart()`: a list of named lists, each with
 /// `name` and either `value` (text) or `file_data` (a raw vector), plus an
 /// optional `filename` and `content_type` for a file.
 fn multipart(fields: &Robj) -> RResult<Multipart> {
+    const ERRORS: binding::FieldErrors = binding::FieldErrors {
+        both: |name| {
+            format!("field '{name}' must have either `value` (text) or `file_data` (raw), not both")
+        },
+        neither: |name| {
+            format!("field '{name}' must have either `value` (text) or `file_data` (raw)")
+        },
+    };
     let list = List::try_from(fields)
         .map_err(|_| RError::invalid("`fields` must be a list of named lists"))?;
-    list.values()
+    let fields = list
+        .values()
         .enumerate()
-        .try_fold(Multipart::new(), |form, (index, field)| {
+        .map(|(index, field)| {
             let number = index + 1;
             let field = List::try_from(&field)
                 .map_err(|_| RError::invalid(format!("field {number} must be a named list")))?;
             let get = |name: &str| self::field(&field, name).unwrap_or_else(|| ().into());
             let name = string(&get("name"), "name")
                 .map_err(|_| RError::invalid(format!("field {number} needs a `name`")))?;
-            let value = opt_string(&get("value"), "value")?;
             let file_data = get("file_data");
             let file_data = if file_data.is_null() {
                 None
@@ -1337,46 +1403,48 @@ fn multipart(fields: &Robj) -> RResult<Multipart> {
                         })?,
                 )
             };
-            match (file_data, value) {
-                (Some(_), Some(_)) => Err(RError::invalid(format!(
-                    "field '{name}' must have either `value` (text) or `file_data` (raw), not both"
-                ))),
-                (Some(data), None) => Ok(form.file(
-                    name,
-                    opt_string(&get("filename"), "filename")?.unwrap_or_else(|| "file".into()),
-                    opt_string(&get("content_type"), "content_type")?
-                        .unwrap_or_else(|| "application/octet-stream".into()),
-                    data,
-                )),
-                (None, Some(value)) => Ok(form.text(name, value)),
-                (None, None) => Err(RError::invalid(format!(
-                    "field '{name}' must have either `value` (text) or `file_data` (raw)"
-                ))),
-            }
+            Ok(binding::FormField {
+                value: opt_string(&get("value"), "value")?,
+                file_data,
+                filename: opt_string(&get("filename"), "filename")?,
+                content_type: opt_string(&get("content_type"), "content_type")?,
+                name,
+            })
         })
+        .collect::<RResult<Vec<_>>>()?;
+    binding::build_multipart(fields, &ERRORS).map_err(RError::invalid)
 }
 
 /// A streaming response's head as an R list, with its body behind `stream`.
-fn streaming_to_list(resp: koon_core::StreamingResponse) -> List {
-    let content_type = resp
-        .headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-        .map(|(_, v)| v.clone());
+fn streaming_to_list(mut resp: koon_core::StreamingResponse) -> List {
+    let content_type = koon_core::header_value(&resp.headers, "content-type").map(str::to_string);
+    let headers = headers_data_frame(&resp.headers);
+    let bytes_sent = resp.bytes_sent() as f64;
+    let bytes_received = resp.bytes_received() as f64;
+    let (status, version, url) = (
+        resp.status,
+        std::mem::take(&mut resp.version),
+        std::mem::take(&mut resp.url),
+    );
+    let request_headers = headers_data_frame(&resp.request_headers);
+    let (tls_resumed, connection_reused) = (resp.tls_resumed, resp.connection_reused);
+    let remote_address = resp.remote_address.take();
     list!(
-        status = resp.status as i32,
-        status_code = resp.status as i32,
-        ok = (200..300).contains(&resp.status),
-        version = resp.version.as_str(),
-        url = resp.url.as_str(),
+        status = status as i32,
+        status_code = status as i32,
+        ok = (200..300).contains(&status),
+        version = version.as_str(),
+        url = url.as_str(),
         content_type = string_or_null(content_type.as_deref()),
-        headers = headers_data_frame(&resp.headers),
-        request_headers = headers_data_frame(&resp.request_headers),
-        tls_resumed = resp.tls_resumed,
-        connection_reused = resp.connection_reused,
-        remote_address = string_or_null(resp.remote_address.as_deref()),
+        headers = headers,
+        request_headers = request_headers,
+        bytes_sent = bytes_sent,
+        bytes_received = bytes_received,
+        tls_resumed = tls_resumed,
+        connection_reused = connection_reused,
+        remote_address = string_or_null(remote_address.as_deref()),
         stream = Robj::from(KoonStream {
-            response: Arc::new(tokio::sync::Mutex::new(Some(resp))),
+            state: StreamState::new(resp, STREAM_CONSUMED),
         })
     )
 }
@@ -1385,43 +1453,28 @@ fn streaming_to_list(resp: koon_core::StreamingResponse) -> List {
 /// documentation lives in `R/koon.R`.
 #[extendr]
 struct KoonStream {
-    response: Arc<tokio::sync::Mutex<Option<koon_core::StreamingResponse>>>,
+    state: StreamState,
 }
 
-fn stream_consumed() -> koon_core::Error {
-    koon_core::Error::Body(
-        "the response body was already read by $collect() or cancelled".into(),
-        None,
-    )
-}
+const STREAM_CONSUMED: &str = "the response body was already read by $collect() or cancelled";
 
 #[extendr]
 impl KoonStream {
     /// The next chunk of the body as a raw vector, or `NULL` at its end.
     fn next_chunk(&self) -> RResult<Robj> {
-        let response = Arc::clone(&self.response);
-        let chunk = block_on_r(async move {
-            let mut guard = response.lock().await;
-            let response = guard.as_mut().ok_or_else(stream_consumed)?;
-            response.next_chunk().await.transpose()
-        })?;
+        let chunk = block_on_interruptible(self.state.next_chunk())??;
         Ok(chunk.map_or_else(|| ().into(), |chunk| Raw::from_bytes(&chunk).into()))
     }
 
     /// The rest of the body as one raw vector.
     fn collect(&self) -> RResult<Raw> {
-        let response = Arc::clone(&self.response);
-        let body = block_on_r(async move {
-            let mut guard = response.lock().await;
-            let mut response = guard.take().ok_or_else(stream_consumed)?;
-            response.collect_body().await
-        })?;
+        let body = block_on_interruptible(self.state.collect())??;
         Ok(Raw::from_bytes(&body))
     }
 
     /// Drop the rest of the body without reading it.
     fn cancel(&self) {
-        drop(self.response.blocking_lock().take());
+        self.state.cancel();
     }
 }
 
@@ -1435,21 +1488,19 @@ struct KoonWebSocket {
 impl KoonWebSocket {
     /// Send a single string as a text message or a raw vector as a binary one.
     fn send(&self, data: Robj) -> RResult<()> {
-        let ws = Arc::clone(&self.ws);
+        let ws = &self.ws;
         if let Some(bytes) = data.as_raw_slice() {
-            let bytes = bytes.to_vec();
-            return block_on_r(async move { ws.send_binary(&bytes).await });
+            return Ok(block_on_interruptible(ws.send_binary(bytes))??);
         }
         let text = string(&data, "data")
             .map_err(|_| RError::invalid("`data` must be a single string or a raw vector"))?;
-        block_on_r(async move { ws.send_text(&text).await })
+        Ok(block_on_interruptible(ws.send_text(&text))??)
     }
 
     /// The next message as `list(type = "text" or "binary", data = ...)`, or
     /// `NULL` once the connection is closed.
     fn receive(&self) -> RResult<Robj> {
-        let ws = Arc::clone(&self.ws);
-        let message = block_on_r(async move { ws.receive().await })?;
+        let message = block_on_interruptible(self.ws.receive())??;
         let (kind, data): (&str, Robj) = match message {
             Some(WsMessage::Text(text)) => ("text", text.into()),
             Some(WsMessage::Binary(bytes)) => ("binary", Raw::from_bytes(&bytes).into()),
@@ -1478,26 +1529,14 @@ impl KoonWebSocket {
             })
             .transpose()?;
         let reason = opt_string(&reason, "reason")?;
-        let ws = Arc::clone(&self.ws);
-        block_on_r(async move { ws.close(code, reason).await })
+        Ok(block_on_interruptible(self.ws.close(code, reason))??)
     }
 }
-
-type RunningProxy = Arc<std::sync::Mutex<Option<koon_core::ProxyServer>>>;
-
-/// Every proxy started and not shut down yet: a server stops once dropped,
-/// and a `KoonProxy` R's garbage collector takes must not take its server
-/// with it.
-static RUNNING_PROXIES: std::sync::Mutex<Vec<RunningProxy>> = std::sync::Mutex::new(Vec::new());
 
 /// A local MITM proxy. The R documentation lives in `R/koon.R`.
 #[extendr]
 struct KoonProxy {
-    server: RunningProxy,
-    port: u16,
-    url: String,
-    ca_cert_path: String,
-    ca_cert_pem: Vec<u8>,
+    handle: binding::ProxyHandle,
 }
 
 #[extendr]
@@ -1506,53 +1545,31 @@ impl KoonProxy {
     fn start(#[default = "NULL"] options: Robj) -> RResult<Self> {
         let (read, _) = read_options(Scope::Proxy, &options)?;
         let config = read.proxy_config()?;
-        let server = runtime().block_on(koon_core::ProxyServer::start(config))?;
-        let proxy = KoonProxy {
-            port: server.port(),
-            url: server.url(),
-            ca_cert_path: server.ca_cert_path().to_string_lossy().into_owned(),
-            ca_cert_pem: server.ca_cert_pem()?,
-            server: Arc::new(std::sync::Mutex::new(Some(server))),
-        };
-        RUNNING_PROXIES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(Arc::clone(&proxy.server));
-        Ok(proxy)
+        let handle = block_on_interruptible(binding::ProxyHandle::start(config))??;
+        Ok(KoonProxy { handle })
     }
 
     fn port(&self) -> i32 {
-        i32::from(self.port)
+        i32::from(self.handle.port)
     }
 
     fn url(&self) -> String {
-        self.url.clone()
+        self.handle.url.clone()
     }
 
     fn ca_cert_path(&self) -> String {
-        self.ca_cert_path.clone()
+        self.handle.ca_cert_path.clone()
     }
 
     fn ca_cert_pem(&self) -> Raw {
-        Raw::from_bytes(&self.ca_cert_pem)
+        Raw::from_bytes(&self.handle.ca_cert_pem)
     }
 
     /// Stop accepting and close every open connection. Calling it again
     /// does nothing.
     fn shutdown(&self) {
-        RUNNING_PROXIES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|running| !Arc::ptr_eq(running, &self.server));
-        let server = self
-            .server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(server) = server {
-            let _guard = runtime().enter();
-            server.shutdown();
-        }
+        let _guard = runtime().enter();
+        self.handle.shutdown();
     }
 }
 
@@ -1580,9 +1597,9 @@ fn verify_report(browser: Robj, #[default = "NULL"] options: Robj) -> RResult<Ro
     let (mut read, _) = read_options(Scope::Verify, &options)?;
     let browser = r_value(&browser, Kind::Browser, "browser")?;
     read.set("browser", browser).map_err(option_error)?;
-    let report = block_on_r(koon_core::verify::verify_options(read))?;
-    let json: serde_json::Value = serde_json::from_str(&report.to_json())
-        .map_err(|e| RError::internal(format!("the report did not parse: {e}")))?;
+    let report = block_on_interruptible(koon_core::verify::verify_options(read))??;
+    let json = serde_json::to_value(&report)
+        .map_err(|e| RError::internal(format!("the report did not convert: {e}")))?;
     Ok(json_to_robj(&json))
 }
 

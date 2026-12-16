@@ -21,10 +21,8 @@ impl CertificateCompressor for BrotliCertCompressor {
     }
 
     fn decompress(&self, input: &[u8], output: &mut dyn std::io::Write) -> std::io::Result<()> {
-        let mut buf = Vec::new();
-        brotli::BrotliDecompress(&mut std::io::Cursor::new(input), &mut buf)?;
-        output.write_all(&buf)?;
-        Ok(())
+        let mut output = output;
+        brotli_decompressor::BrotliDecompress(&mut std::io::Cursor::new(input), &mut output)
     }
 }
 
@@ -41,12 +39,7 @@ impl CertificateCompressor for ZlibCertCompressor {
     }
 
     fn decompress(&self, input: &[u8], output: &mut dyn std::io::Write) -> std::io::Result<()> {
-        use std::io::Read;
-        let mut decoder = flate2::read::ZlibDecoder::new(input);
-        let mut buf = Vec::new();
-        decoder.read_to_end(&mut buf)?;
-        output.write_all(&buf)?;
-        Ok(())
+        std::io::copy(&mut flate2::read::ZlibDecoder::new(input), output).map(|_| ())
     }
 }
 
@@ -63,11 +56,6 @@ impl CertificateCompressor for ZstdCertCompressor {
     }
 
     fn decompress(&self, input: &[u8], output: &mut dyn std::io::Write) -> std::io::Result<()> {
-        use std::io::Read;
-        let mut decoder = zstd::Decoder::new(input)?;
-        let mut buf = Vec::new();
-        decoder.read_to_end(&mut buf)?;
-        output.write_all(&buf)?;
-        Ok(())
+        std::io::copy(&mut zstd::Decoder::new(input)?, output).map(|_| ())
     }
 }

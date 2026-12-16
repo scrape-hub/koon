@@ -3,10 +3,10 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use h3::error::{Code, StreamError};
 use h3::fingerprint::ConnectionClose;
 use h3_quinn::quinn;
@@ -34,7 +34,7 @@ const SHUTDOWN_WAIT: Duration = Duration::from_millis(300);
 
 const SHUTDOWN_YIELDS: u32 = 64;
 
-const SETTINGS_WAIT: Duration = Duration::from_millis(1);
+const SETTINGS_YIELDS: u32 = 64;
 
 #[derive(Clone)]
 pub(super) struct NewH3 {
@@ -325,7 +325,7 @@ fn transport_error_code(code: u64) -> Option<quinn::TransportErrorCode> {
         .map(quinn::TransportErrorCode::from)
 }
 
-impl super::ClientInner {
+impl super::Connector {
     pub(super) fn close_h3(&self) {
         if let Some(setup) = self.quic_setup.get() {
             self.h3_connections
@@ -414,14 +414,14 @@ impl super::Client {
             return;
         }
         let origin = alt_origin(&key.host, proxy);
-        let Some((h3_port, validated)) = self.alt_svc_alternative(&origin, key.port) else {
+        let Some((h3_port, validated)) = self.session.alt_svc_alternative(&origin, key.port) else {
             return;
         };
         let neqo = self.quic_stack() == Some(crate::quic::QuicStack::Neqo);
         if neqo && validated {
             return;
         }
-        let Some(attempt) = H3Attempts::reserve(&self.h3_attempts, key) else {
+        let Some(attempt) = H3Attempts::reserve(&self.connector.h3_attempts, key) else {
             return;
         };
         let (client, key, proxy) = (self.handle(), key.clone(), proxy.cloned());
@@ -436,33 +436,32 @@ impl super::Client {
     }
 
     pub(super) fn shutdown_h3(&self) -> impl Future<Output = ()> + use<> {
-        let closing = match self.quic_setup.get() {
+        let closing = match self.connector.quic_setup.get() {
             Some(setup) => self
+                .connector
                 .h3_connections
                 .close_all_now(&setup.http3().close_on_shutdown),
             None => Vec::new(),
         };
         async move {
             let deadline = tokio::time::Instant::now() + SHUTDOWN_WAIT;
-            let mut yields = 0;
             for (connection, sent) in closing {
-                while connection.stats().udp_tx.datagrams <= sent {
+                let gone = || connection.stats().udp_tx.datagrams > sent;
+                if yield_to_drivers(SHUTDOWN_YIELDS, gone).await {
+                    continue;
+                }
+                while !gone() {
                     if tokio::time::Instant::now() >= deadline {
                         return;
                     }
-                    if yields < SHUTDOWN_YIELDS {
-                        yields += 1;
-                        tokio::task::yield_now().await;
-                    } else {
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             }
         }
     }
 
     fn quic_setup(&self) -> Result<Arc<QuicSetup>, Error> {
-        if let Some(setup) = self.quic_setup.get() {
+        if let Some(setup) = self.connector.quic_setup.get() {
             return Ok(setup.clone());
         }
         let quic = self
@@ -473,10 +472,12 @@ impl super::Client {
         let setup = Arc::new(QuicSetup::new(
             quic,
             &self.profile.tls,
-            self.session_cache.is_some(),
+            self.connector.session_cache.is_some(),
+            Some(self.connector.missing_issuers.clone()),
         )?);
-        let _ = self.quic_setup.set(setup);
+        let _ = self.connector.quic_setup.set(setup);
         Ok(self
+            .connector
             .quic_setup
             .get()
             .expect("QUIC setup was just set")
@@ -489,7 +490,7 @@ impl super::Client {
         h3_port: u16,
         proxy: Option<&ProxyConfig>,
     ) -> JoinHandle<Result<NewH3, Error>> {
-        let (attempt, publish) = match H3Attempts::start_or_join(&self.h3_attempts, key) {
+        let (attempt, publish) = match H3Attempts::start_or_join(&self.connector.h3_attempts, key) {
             Ok(started) => started,
             Err(mut outcome) => {
                 return tokio::spawn(async move {
@@ -505,6 +506,7 @@ impl super::Client {
         };
         let origin = alt_origin(&key.host, proxy).into_owned();
         let scope = proxy.map(ProxyConfig::url_with_auth).unwrap_or_default();
+        let route_proxy = proxy.cloned();
         let refuse = proxy.map(proxy_endpoint);
         let setup = async {
             let setup = self.quic_setup()?;
@@ -525,7 +527,7 @@ impl super::Client {
                 })?
                 .first()
                 .ok_or_else(|| Error::Quic(format!("no address for {}", key.host), None))?;
-            let bind = match self.local_address {
+            let bind = match self.config.local_address {
                 Some(local) => SocketAddr::new(local, 0),
                 None if addr.is_ipv6() => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
                 None => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
@@ -535,8 +537,8 @@ impl super::Client {
         }
         .await;
 
-        let (pool, alt_svc, key) = (self.pool.clone(), self.alt_svc.clone(), key.clone());
-        let connections = self.h3_connections.clone();
+        let (pool, alt_svc, key) = (self.pool.clone(), self.session.alt_svc.clone(), key.clone());
+        let connections = self.connector.h3_connections.clone();
         tokio::spawn(async move {
             let broken = {
                 let (alt_svc, origin, port) = (alt_svc.clone(), origin.clone(), key.port);
@@ -563,6 +565,7 @@ impl super::Client {
                         ech_config_list,
                         partition,
                         scope,
+                        proxy: route_proxy,
                         lost,
                     };
                     connect_h3(setup, endpoint, target, broken.clone()).await
@@ -573,7 +576,7 @@ impl super::Client {
                 Ok((conn, info)) => {
                     crate::util::lock_recover(&alt_svc).confirm(&origin, key.port);
                     connections.add(&conn);
-                    let id = pool.put_mux(key, Mux::H3(conn.clone()), info.clone());
+                    let id = pool.put_mux(&key, Mux::H3(conn.clone()), info.clone());
                     Ok(NewH3 { conn, info, id })
                 }
                 Err(e) => {
@@ -603,7 +606,7 @@ impl super::Client {
         let (socket, lost) = crate::quic::socks_udp::RelaySocket::open(
             tcp,
             auth,
-            self.local_address,
+            self.config.local_address,
             &key.host,
             h3_port,
         )
@@ -655,10 +658,11 @@ impl super::Client {
             early_hints,
         };
         let mut result = request.run(sender).await;
-        if early && result.is_err() {
-            if let Some(sender) = conn.resend_after_rejection().await {
-                result = request.run(sender).await;
-            }
+        if early
+            && result.is_err()
+            && let Some(sender) = conn.resend_after_rejection().await
+        {
+            result = request.run(sender).await;
         }
         if result.as_ref().is_ok_and(|parts| parts.status == 425)
             && conn.resends_too_early(early, early_ok).await
@@ -914,6 +918,7 @@ struct Target<'a> {
     ech_config_list: Option<Vec<u8>>,
     partition: String,
     scope: String,
+    proxy: Option<ProxyConfig>,
     lost: Option<ControlLost>,
 }
 
@@ -969,12 +974,12 @@ async fn connect_h3(
     };
     let weak = Arc::downgrade(&conn.0);
     tokio::spawn(async move {
-        if lost.wait_for(|lost| *lost).await.is_ok() {
-            if let Some(shared) = weak.upgrade() {
-                shared
-                    .connection
-                    .close(0u32.into(), b"SOCKS5 UDP association lost");
-            }
+        if lost.wait_for(|lost| *lost).await.is_ok()
+            && let Some(shared) = weak.upgrade()
+        {
+            shared
+                .connection
+                .close(0u32.into(), b"SOCKS5 UDP association lost");
         }
     });
     Ok((conn, info))
@@ -994,6 +999,7 @@ async fn handshake_h3(
                 target.ech_config_list.as_deref(),
                 &target.partition,
                 &target.scope,
+                target.proxy.as_ref(),
             )?,
             target.addr,
             target.host,
@@ -1049,17 +1055,23 @@ async fn handshake_h3(
     }
 }
 
-async fn server_settings(sender: &H3Sender) {
-    let deadline = Instant::now() + SETTINGS_WAIT;
-    std::future::poll_fn(|cx| match sender.poll_peer_settings(cx) {
-        Poll::Ready(_) => Poll::Ready(()),
-        Poll::Pending if Instant::now() >= deadline => Poll::Ready(()),
-        Poll::Pending => {
-            cx.waker().wake_by_ref();
-            Poll::Pending
+async fn yield_to_drivers(times: u32, mut done: impl FnMut() -> bool) -> bool {
+    for _ in 0..times {
+        if done() {
+            return true;
         }
-    })
-    .await;
+        tokio::task::yield_now().await;
+    }
+    done()
+}
+
+async fn server_settings(sender: &H3Sender) {
+    let mut ready = || {
+        std::future::poll_fn(|cx| Poll::Ready(sender.poll_peer_settings(cx).is_ready()))
+            .now_or_never()
+            .unwrap_or(false)
+    };
+    yield_to_drivers(SETTINGS_YIELDS, &mut ready).await;
 }
 
 async fn settle_early_data(

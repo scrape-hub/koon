@@ -3,27 +3,20 @@ mod headers;
 mod http2;
 mod quic;
 mod tls;
+mod variant;
 
 use crate::Error;
-use crate::tls::config::{TrustAnchorId, TrustAnchorOrder};
+use crate::tls::config::TrustAnchorId;
 
-use super::{BrowserProfile, HeaderFamily, LanguageSource, Os, UiTable, table_version};
-pub(super) use client_hints::{
-    ANDROID_DEVICE, ChromiumUaClientHints, Device, MACOS_DEVICE, WINDOWS_DEVICE,
-    chromium_ua_client_hints, chromium_ua_client_hints_on,
-};
+use super::releases::CHROME_SINCE_TRUST_ANCHORS;
+use super::{BrowserProfile, LanguageSource, Os, UiTable, table_version};
+pub(super) use client_hints::{ANDROID_DEVICE, Device, MACOS_DEVICE, WINDOWS_DEVICE};
 use client_hints::{CHROME_DEFAULT_MAJOR, CHROME_FULL_VERSIONS, full_version_for_os};
-pub(super) use headers::{
-    BrandListKind, CHROMIUM_ACCEPT_ENCODING_NO_ZSTD, ChromiumHeaders, chromium_brand_list,
-    chromium_headers, set_header,
+pub(super) use tls::chromium_trust_anchor_ids;
+pub(super) use variant::{
+    BrandVersion, Brands, ChromiumRelease, ChromiumVariant, HintOverrides, chrome_device,
+    chromium_profile,
 };
-pub(super) use http2::chrome_http2;
-pub(super) use quic::chromium_quic;
-use tls::{
-    CHROME_152_MACOS_TRUST_ANCHOR_ORDER, CHROME_PQC_BANDWIDTH_VERSION,
-    CHROME_TRUST_ANCHORS_VERSION, pqc_bandwidth_experiment,
-};
-pub(super) use tls::{chromium_tls, chromium_trust_anchor_ids};
 
 /// Chrome browser profile factory.
 ///
@@ -64,7 +57,7 @@ impl Chrome {
             |t| t.0,
         )?;
         let trust_anchor_ids =
-            chromium_trust_anchor_ids(major, major >= CHROME_TRUST_ANCHORS_VERSION)?;
+            chromium_trust_anchor_ids(major, major >= CHROME_SINCE_TRUST_ANCHORS)?;
         Ok(chrome_profile(row, os, trust_anchor_ids))
     }
 
@@ -77,9 +70,37 @@ impl Chrome {
             .find(|row| row.0 == Self::DEFAULT_VERSION)
             .expect("the default Chrome version has a row");
         let trust_anchor_ids =
-            chromium_trust_anchor_ids(row.0, row.0 >= CHROME_TRUST_ANCHORS_VERSION)
+            chromium_trust_anchor_ids(row.0, row.0 >= CHROME_SINCE_TRUST_ANCHORS)
                 .expect("the default Chrome version's Chrome Root Store is embedded");
         chrome_profile(row, super::DEFAULT_OS, trust_anchor_ids)
+    }
+}
+
+const CHROME: ChromiumVariant = ChromiumVariant {
+    brand: "Google Chrome",
+    brands: Brands::Grease,
+    brand_version: BrandVersion::Major,
+    ua_infix: None,
+    ua_suffix: None,
+    ua_suffix_android: None,
+    jxl: true,
+    signed_exchange: true,
+    zstd: true,
+    accept_language: "en-US,en;q=0.9",
+    sec_gpc: false,
+    language: chrome_language,
+    farble_accept_language: false,
+    quic: true,
+    field_trials: true,
+    device: chrome_device,
+    hints: HintOverrides::NONE,
+    http2_without_push: false,
+};
+
+pub(super) fn chrome_language(os: Os) -> LanguageSource {
+    match os {
+        Os::Android => LanguageSource::DeviceThenTable(UiTable::ChromiumAndroid),
+        _ => LanguageSource::UiTable(UiTable::Chromium),
     }
 }
 
@@ -89,45 +110,13 @@ fn chrome_profile(
     trust_anchor_ids: Option<Vec<TrustAnchorId>>,
 ) -> BrowserProfile {
     let (major, versions) = row;
-    let mut tls = chromium_tls(major, trust_anchor_ids);
-    if major >= CHROME_PQC_BANDWIDTH_VERSION {
-        tls.server_padding_trial = Some(pqc_bandwidth_experiment());
-    }
-    let quic = chromium_quic(&tls);
-    if os == Os::MacOS && major == 152 {
-        tls.trust_anchor_ids = Some(
-            CHROME_152_MACOS_TRUST_ANCHOR_ORDER
-                .iter()
-                .map(|id| TrustAnchorId::from_static(id))
-                .collect(),
-        );
-        tls.trust_anchor_order = TrustAnchorOrder::Listed;
-    }
     let full = full_version_for_os(versions, os);
-    BrowserProfile {
-        farble_accept_language: false,
-        multipart: Some(crate::BoundaryStyle::WebKit),
-        language_source: Some(match os {
-            Os::Android => LanguageSource::DeviceThenTable(UiTable::ChromiumAndroid),
-            _ => LanguageSource::UiTable(UiTable::Chromium),
-        }),
-        header_family: Some(HeaderFamily::Chromium),
-        ua_client_hints: Some(chromium_ua_client_hints(
-            os,
-            major,
-            "Google Chrome",
-            full,
-            full,
-        )),
-        quic: Some(quic),
-        tls,
-        http2: chrome_http2(),
-        headers: chromium_headers(ChromiumHeaders {
-            os,
-            chromium_major: major,
-            brand: "Google Chrome",
-            brand_major: major,
-            ua_product: "",
-        }),
-    }
+    let release = ChromiumRelease {
+        chromium_major: major,
+        brand_major: major,
+        brand_full: full,
+        chromium_full: full,
+        opera: None,
+    };
+    chromium_profile(&CHROME, &release, os, trust_anchor_ids)
 }

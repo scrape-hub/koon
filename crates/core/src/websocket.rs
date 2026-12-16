@@ -1,3 +1,5 @@
+mod deflate;
+
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
@@ -135,11 +137,8 @@ pub(crate) struct H2Close {
 pub(crate) struct Policy {
     pub over_h2: OverH2,
     pub close: H2Close,
+    pub deflate_min_size: usize,
 }
-
-const CHROMIUM_END_STREAM_REPLY_VERSION: u32 = 154;
-
-const CHROMIUM_END_STREAM_WITH_CLOSE_VERSION: u32 = 155;
 
 pub(crate) fn policy(profile: &BrowserProfile) -> Policy {
     match HeaderFamily::of(profile) {
@@ -149,19 +148,21 @@ pub(crate) fn policy(profile: &BrowserProfile) -> Policy {
                 .and_then(|v| v.split('.').next())
                 .and_then(|v| v.parse::<u32>().ok());
             let since = |version: u32| chromium.is_none_or(|major| major >= version);
-            let behavior = if since(CHROMIUM_END_STREAM_WITH_CLOSE_VERSION) {
-                ClosingBehavior::EndStreamWithClose
-            } else if since(CHROMIUM_END_STREAM_REPLY_VERSION) {
-                ClosingBehavior::AnswerEndStream
-            } else {
-                ClosingBehavior::Wait
-            };
+            let behavior =
+                if since(crate::profile::releases::CHROME_SINCE_WEBSOCKET_END_STREAM_WITH_CLOSE) {
+                    ClosingBehavior::EndStreamWithClose
+                } else if since(crate::profile::releases::CHROME_SINCE_WEBSOCKET_END_STREAM_REPLY) {
+                    ClosingBehavior::AnswerEndStream
+                } else {
+                    ClosingBehavior::Wait
+                };
             Policy {
                 over_h2: OverH2::ExistingConnection,
                 close: H2Close {
                     linger: Duration::from_secs(2),
                     behavior,
                 },
+                deflate_min_size: 0,
             }
         }
         HeaderFamily::Firefox => Policy {
@@ -170,6 +171,7 @@ pub(crate) fn policy(profile: &BrowserProfile) -> Policy {
                 linger: Duration::from_secs(1),
                 behavior: ClosingBehavior::Wait,
             },
+            deflate_min_size: 0,
         },
         HeaderFamily::Safari if SafariLayout::of(profile).stack == SafariStack::Tahoe => Policy {
             over_h2: OverH2::ExistingConnection,
@@ -177,12 +179,18 @@ pub(crate) fn policy(profile: &BrowserProfile) -> Policy {
                 linger: Duration::ZERO,
                 behavior: ClosingBehavior::ResetAfterClose,
             },
+            deflate_min_size: 0,
         },
-        _ => Policy {
+        family => Policy {
             over_h2: OverH2::Never,
             close: H2Close {
                 linger: Duration::from_secs(2),
                 behavior: ClosingBehavior::Wait,
+            },
+            deflate_min_size: if family == HeaderFamily::OkHttp {
+                1024
+            } else {
+                0
             },
         },
     }
@@ -221,11 +229,33 @@ fn check_selected<'a>(
     Ok(())
 }
 
+async fn open(
+    io: BoxedIo,
+    offered: &[(String, String)],
+    selected: Option<&str>,
+    deflate_min_size: usize,
+) -> Result<WebSocket, Error> {
+    let params = deflate::negotiate(header_value(offered, "sec-websocket-extensions"), selected)
+        .map_err(|_| {
+            invalid(ProtocolError::InvalidHeader(http::HeaderName::from_static(
+                "sec-websocket-extensions",
+            )))
+        })?;
+    let io: BoxedIo = match params {
+        Some(params) => Box::new(deflate::DeflateStream::new(io, params, deflate_min_size)),
+        None => io,
+    };
+    Ok(WebSocket::new(
+        WsStream::from_raw_socket(io, Role::Client, None).await,
+    ))
+}
+
 pub(crate) async fn connect(
     mut conn: BoxedIo,
     uri: &Uri,
     headers: Vec<(String, String)>,
     key: &str,
+    deflate_min_size: usize,
 ) -> Result<(WebSocket, Vec<(String, String)>), Error> {
     let target = uri.path_and_query().map_or("/", |pq| pq.as_str());
     http1::write_request(&mut conn, &Method::GET, target, &headers, None).await?;
@@ -260,8 +290,9 @@ pub(crate) async fn connect(
     check_selected(&headers, value)?;
 
     let prefixed: BoxedIo = Box::new(PrefixedStream::new(response.leftover, conn));
-    let ws = WsStream::from_raw_socket(prefixed, Role::Client, None).await;
-    Ok((WebSocket::new(ws), response.headers))
+    let selected = value("sec-websocket-extensions");
+    let ws = open(prefixed, &headers, selected, deflate_min_size).await?;
+    Ok((ws, response.headers))
 }
 
 pub(crate) async fn connect_h2(
@@ -270,6 +301,7 @@ pub(crate) async fn connect_h2(
     recv: http2::RecvStream,
     offered: &[(String, String)],
     close: H2Close,
+    deflate_min_size: usize,
 ) -> Result<(WebSocket, Vec<(String, String)>), Error> {
     let headers: Vec<(String, String)> = response
         .headers
@@ -300,8 +332,12 @@ pub(crate) async fn connect_h2(
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.as_str())
     })?;
-    let ws = WsStream::from_raw_socket(Box::new(stream), Role::Client, None).await;
-    Ok((WebSocket::new(ws), headers))
+    let selected = headers
+        .iter()
+        .find(|(k, _)| k == "sec-websocket-extensions")
+        .map(|(_, v)| v.as_str());
+    let ws = open(Box::new(stream), offered, selected, deflate_min_size).await?;
+    Ok((ws, headers))
 }
 
 #[derive(Clone, Default)]
@@ -384,10 +420,11 @@ impl H2Stream {
     }
 
     fn reset_when_closed(&mut self) {
-        if self.sent.saw_close && (self.received.saw_close || self.ended) {
-            if let Some(mut send) = self.send.take() {
-                send.send_reset_after_data(http2::Reason::NO_ERROR);
-            }
+        if self.sent.saw_close
+            && (self.received.saw_close || self.ended)
+            && let Some(mut send) = self.send.take()
+        {
+            send.send_reset_after_data(http2::Reason::NO_ERROR);
         }
     }
 
@@ -588,11 +625,12 @@ impl Drop for H2Stream {
             if self.end_sent && (self.ended || recv.is_end_stream()) {
                 return;
             }
-            if self.end_sent && self.received.saw_close {
-                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                    runtime.spawn(linger(send, recv, self.close));
-                    return;
-                }
+            if self.end_sent
+                && self.received.saw_close
+                && let Ok(runtime) = tokio::runtime::Handle::try_current()
+            {
+                runtime.spawn(linger(send, recv, self.close));
+                return;
             }
             send.send_reset(http2::Reason::CANCEL);
             return;
@@ -604,11 +642,12 @@ impl Drop for H2Stream {
             end_send_half(&mut send, self.close);
             return;
         }
-        if self.sent.saw_close && self.received.saw_close {
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn(linger(send, recv, self.close));
-                return;
-            }
+        if self.sent.saw_close
+            && self.received.saw_close
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(linger(send, recv, self.close));
+            return;
         }
         send.send_reset(http2::Reason::CANCEL);
     }

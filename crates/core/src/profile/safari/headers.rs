@@ -1,4 +1,8 @@
-use super::{BrowserProfile, Release, Stack};
+use super::{BrowserProfile, Os, Release, SAFARI_VERSIONS, SafariVersion, Stack};
+use crate::client::headers::order_tables::{
+    SAFARI_NAV, SAFARI_SONOMA_GET, SAFARI_SONOMA_LEGACY_FIRST,
+};
+use crate::profile::in_table_order;
 
 const SAFARI_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
 
@@ -7,49 +11,40 @@ pub(super) fn safari_headers(
     release: Release,
     user_agent: String,
 ) -> Vec<(String, String)> {
-    let names: &[&str] = match (release.http, fetch_metadata) {
-        (Stack::Sonoma, false) => &["user-agent", "accept", "accept-language", "accept-encoding"],
-        (Stack::Sonoma, true) => &[
-            "accept",
-            "sec-fetch-site",
-            "accept-encoding",
-            "sec-fetch-mode",
-            "user-agent",
-            "accept-language",
-            "sec-fetch-dest",
-        ],
-        _ => &[
-            "sec-fetch-dest",
-            "user-agent",
-            "accept",
-            "sec-fetch-site",
-            "sec-fetch-mode",
-            "accept-language",
-            "priority",
-            "accept-encoding",
-        ],
-    };
+    let modern = release.http != Stack::Sonoma;
     let accept_encoding = if release.zstd {
         "gzip, deflate, br, zstd"
     } else {
         "gzip, deflate, br"
     };
-    names
-        .iter()
-        .map(|&name| {
-            let value = match name {
-                "user-agent" => user_agent.as_str(),
-                "accept" => SAFARI_ACCEPT,
-                "accept-encoding" => accept_encoding,
-                "accept-language" => "en-US,en;q=0.9",
-                "sec-fetch-site" => "none",
-                "sec-fetch-mode" => "navigate",
-                "sec-fetch-dest" => "document",
-                _ => "u=0, i",
-            };
-            (name.to_string(), value.to_string())
-        })
-        .collect()
+    let mut headers = vec![
+        ("user-agent", user_agent.as_str()),
+        ("accept", SAFARI_ACCEPT),
+        ("accept-language", "en-US,en;q=0.9"),
+        ("accept-encoding", accept_encoding),
+    ];
+    if fetch_metadata || modern {
+        headers.extend([
+            ("sec-fetch-site", "none"),
+            ("sec-fetch-mode", "navigate"),
+            ("sec-fetch-dest", "document"),
+        ]);
+    }
+    if modern {
+        headers.push(("priority", "u=0, i"));
+    }
+    let order = match (modern, fetch_metadata) {
+        (false, false) => SAFARI_SONOMA_LEGACY_FIRST,
+        (false, true) => SAFARI_SONOMA_GET,
+        (true, _) => SAFARI_NAV,
+    };
+    in_table_order(
+        headers
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect(),
+        order,
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +54,24 @@ pub(crate) struct SafariLayout {
     pub(crate) fetch_metadata: bool,
     pub(crate) chips: bool,
     pub(crate) version: (u32, u32),
+}
+
+fn http_stack(ios: bool, version: Option<(u32, u32)>) -> Stack {
+    let listed = |entry: &SafariVersion| -> (u32, u32) {
+        let mut parts = entry.version.split('.').map(|p| p.parse().unwrap_or(0));
+        (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
+    };
+    let entry = match version {
+        None => SAFARI_VERSIONS.last(),
+        Some(version) => SAFARI_VERSIONS
+            .iter()
+            .rev()
+            .find(|entry| listed(entry) <= version)
+            .or(SAFARI_VERSIONS.first()),
+    }
+    .expect("the table lists Safari versions");
+    let os = if ios { Os::Ios } else { Os::MacOS };
+    entry.release(os).unwrap_or(entry.macos).http
 }
 
 impl SafariLayout {
@@ -73,12 +86,7 @@ impl SafariLayout {
             .split('.')
             .map(|part| part.parse::<u32>().ok());
         let (major, minor) = (version.next().flatten(), version.next().flatten());
-        let stack = match major {
-            Some(major) if major <= 17 => Stack::Sonoma,
-            Some(18) if !ios && minor == Some(0) => Stack::Sonoma,
-            Some(18) => Stack::Sequoia,
-            _ => Stack::Tahoe,
-        };
+        let stack = http_stack(ios, major.zip(minor.or(Some(0))));
         let fetch_metadata = profile
             .headers
             .iter()

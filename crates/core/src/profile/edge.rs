@@ -1,10 +1,10 @@
 use crate::Error;
 
 use super::chrome::{
-    ChromiumHeaders, ChromiumUaClientHints, Device, MACOS_DEVICE, WINDOWS_DEVICE, chrome_http2,
-    chromium_headers, chromium_quic, chromium_tls, chromium_ua_client_hints_on,
+    BrandVersion, Brands, ChromiumRelease, ChromiumVariant, Device, HintOverrides, MACOS_DEVICE,
+    WINDOWS_DEVICE, chromium_profile,
 };
-use super::{BrowserProfile, HeaderFamily, LanguageSource, Os, UiTable, last_row, table_version};
+use super::{BrowserProfile, LanguageSource, Os, UiTable, last_row, table_version};
 
 /// Edge browser profile factory.
 ///
@@ -60,56 +60,50 @@ fn edge_device(os: Os) -> Option<Device> {
     }
 }
 
-fn edge_profile(row: (u32, &'static str, &'static str), os: Os) -> BrowserProfile {
-    let (major, mut full, chromium_full) = row;
-    let tls = chromium_tls(major, None);
-    if os == Os::Android {
-        if let Some(&(_, android)) = EDGE_ANDROID_FULL_VERSIONS
-            .iter()
-            .find(|&&(m, _)| m == major)
-        {
-            full = android;
-        }
-    }
-    let ua_product = if os == Os::Android {
-        format!(" EdgA/{major}.0.0.0")
-    } else {
-        format!(" Edg/{major}.0.0.0")
-    };
-    BrowserProfile {
-        farble_accept_language: false,
-        multipart: Some(crate::BoundaryStyle::WebKit),
-        language_source: Some(match os {
-            Os::MacOS => LanguageSource::LanguageThenTable(UiTable::Edge),
-            Os::Android => LanguageSource::DeviceThenTable(UiTable::Edge),
-            _ => LanguageSource::UiTable(UiTable::Edge),
-        }),
-        header_family: Some(HeaderFamily::Chromium),
-        ua_client_hints: Some(chromium_ua_client_hints_on(ChromiumUaClientHints {
-            os,
-            chromium_major: major,
-            brand: "Microsoft Edge",
-            brand_full: full,
-            chromium_full,
-            device: edge_device(os),
-        })),
-        quic: Some(chromium_quic(&tls)),
-        tls,
-        http2: chrome_http2(),
-        headers: edge_headers(os, major, &ua_product),
+const EDGE: ChromiumVariant = ChromiumVariant {
+    brand: "Microsoft Edge",
+    brands: Brands::Grease,
+    brand_version: BrandVersion::Major,
+    ua_infix: None,
+    ua_suffix: Some(" Edg/"),
+    ua_suffix_android: Some(" EdgA/"),
+    jxl: false,
+    signed_exchange: true,
+    zstd: true,
+    accept_language: "en-US,en;q=0.9",
+    sec_gpc: false,
+    language: edge_language,
+    farble_accept_language: false,
+    quic: true,
+    field_trials: false,
+    device: edge_device,
+    hints: HintOverrides::NONE,
+    http2_without_push: false,
+};
+
+fn edge_language(os: Os) -> LanguageSource {
+    match os {
+        Os::MacOS => LanguageSource::LanguageThenTable(UiTable::Edge),
+        Os::Android => LanguageSource::DeviceThenTable(UiTable::Edge),
+        _ => LanguageSource::UiTable(UiTable::Edge),
     }
 }
 
-fn edge_headers(os: Os, major: u32, ua_product: &str) -> Vec<(String, String)> {
-    let mut headers = chromium_headers(ChromiumHeaders {
-        os,
-        chromium_major: major,
-        brand: "Microsoft Edge",
-        brand_major: major,
-        ua_product,
-    });
-    if let Some(accept) = headers.iter_mut().find(|(k, _)| k == "accept") {
-        accept.1 = accept.1.replace("image/jxl,", "");
+fn edge_profile(row: (u32, &'static str, &'static str), os: Os) -> BrowserProfile {
+    let (major, mut full, chromium_full) = row;
+    if os == Os::Android
+        && let Some(&(_, android)) = EDGE_ANDROID_FULL_VERSIONS
+            .iter()
+            .find(|&&(m, _)| m == major)
+    {
+        full = android;
     }
-    headers
+    let release = ChromiumRelease {
+        chromium_major: major,
+        brand_major: major,
+        brand_full: full,
+        chromium_full,
+        opera: None,
+    };
+    chromium_profile(&EDGE, &release, os, None)
 }

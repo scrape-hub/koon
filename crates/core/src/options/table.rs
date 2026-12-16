@@ -14,6 +14,21 @@ const fn flag(long: &'static str, value_name: &'static str, form: CliForm) -> Op
         short: None,
         value_name,
         form,
+        env: None,
+    })
+}
+
+const fn secret_flag(
+    long: &'static str,
+    value_name: &'static str,
+    env: &'static str,
+) -> Option<CliFlag> {
+    Some(CliFlag {
+        long,
+        short: None,
+        value_name,
+        form: CliForm::Value,
+        env: Some(env),
     })
 }
 
@@ -28,6 +43,7 @@ const fn short_flag(
         short: Some(short),
         value_name,
         form,
+        env: None,
     })
 }
 
@@ -62,7 +78,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         doc: "Proxy URL: `http://`, `https://`, `socks5://` or `socks5h://` (the same: the \
               proxy resolves the host name), optionally with `user:pass@`. An `https://` proxy \
               is reached over TLS and its certificate is verified (see {proxy_ca_certs}).",
-        cli: flag("proxy", "URL", CliForm::Value),
+        cli: secret_flag("proxy", "URL", "KOON_PROXY"),
     },
     OptionSpec {
         name: "proxies",
@@ -479,7 +495,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         scopes: PROXY,
         default: None,
         doc: "`Proxy-Authorization: Basic` credentials every client of the proxy must send.",
-        cli: flag("auth", "USER:PASS", CliForm::Value),
+        cli: secret_flag("auth", "USER:PASS", "KOON_PROXY_AUTH"),
     },
     OptionSpec {
         name: "max_connections",

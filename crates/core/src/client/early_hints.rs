@@ -533,7 +533,7 @@ impl Cache {
         received: Instant,
     ) {
         if let Some(lifetime) = freshness(status, headers) {
-            let age = header(headers, "age")
+            let age = super::headers::header_value(headers, "age")
                 .and_then(|age| age.trim().parse::<u64>().ok())
                 .map_or(Duration::ZERO, Duration::from_secs);
             if let Some(until) = (received + lifetime).checked_sub(age) {
@@ -543,13 +543,6 @@ impl Cache {
         }
         self.fresh_until.pop(&key);
     }
-}
-
-fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.as_str())
 }
 
 fn freshness(status: u16, headers: &[(String, String)]) -> Option<Duration> {
@@ -568,7 +561,8 @@ fn freshness(status: u16, headers: &[(String, String)]) -> Option<Duration> {
     if directives
         .iter()
         .any(|d| d == "no-store" || d == "no-cache" || d.starts_with("no-cache="))
-        || header(headers, "vary").is_some_and(|vary| vary.split(',').any(|v| v.trim() == "*"))
+        || super::headers::header_value(headers, "vary")
+            .is_some_and(|vary| vary.split(',').any(|v| v.trim() == "*"))
     {
         return None;
     }
@@ -579,17 +573,18 @@ fn freshness(status: u16, headers: &[(String, String)]) -> Option<Duration> {
     {
         return Some(Duration::from_secs(max_age));
     }
-    let date = header(headers, "date")
+    let date = super::headers::header_value(headers, "date")
         .and_then(crate::cookie::parse_http_date)
         .unwrap_or_else(SystemTime::now);
-    if let Some(expires) = header(headers, "expires") {
+    if let Some(expires) = super::headers::header_value(headers, "expires") {
         return Some(
             crate::cookie::parse_http_date(expires)
                 .and_then(|expires| expires.duration_since(date).ok())
                 .unwrap_or(Duration::ZERO),
         );
     }
-    let modified = header(headers, "last-modified").and_then(crate::cookie::parse_http_date)?;
+    let modified = super::headers::header_value(headers, "last-modified")
+        .and_then(crate::cookie::parse_http_date)?;
     Some(date.duration_since(modified).ok()? / 10)
 }
 
@@ -721,7 +716,7 @@ impl PreloadRequest {
 
     async fn send(self, client: &Client, top_site: String, proxy_url: Option<String>) {
         let key = (top_site, self.url.to_string());
-        if crate::util::lock_recover(&client.early_hint_cache).is_fresh(&key) {
+        if crate::util::lock_recover(&client.session.early_hint_cache).is_fresh(&key) {
             return;
         }
         let headers = headers::preload_headers(
@@ -747,7 +742,7 @@ impl PreloadRequest {
             .fetch_preload(&self.url, &options, headers, Arc::new(self.frame))
             .await
         {
-            crate::util::lock_recover(&client.early_hint_cache).store(
+            crate::util::lock_recover(&client.session.early_hint_cache).store(
                 key,
                 status,
                 &response_headers,

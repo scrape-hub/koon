@@ -16,7 +16,7 @@ fn cf_hash_exact(name: &str) -> u64 {
 fn hash_chars(chars: Vec<u32>) -> u64 {
     let len = chars.len();
     let mut result = len as u64;
-    let mut four = |c: &[u32]| {
+    let mut four = |c: &[u32; 4]| {
         let inner = c[0]
             .wrapping_mul(257)
             .wrapping_add(c[1])
@@ -29,9 +29,8 @@ fn hash_chars(chars: Vec<u32>) -> u64 {
             .wrapping_add(u64::from(inner));
     };
     if len <= 96 {
-        let mut quads = chars.chunks_exact(4);
-        quads.by_ref().for_each(&mut four);
-        let rest = quads.remainder();
+        let (quads, rest) = chars.as_chunks::<4>();
+        quads.iter().for_each(&mut four);
         for &c in rest {
             result = result.wrapping_mul(257).wrapping_add(u64::from(c));
         }
@@ -42,7 +41,7 @@ fn hash_chars(chars: Vec<u32>) -> u64 {
             &chars[middle..middle + 32],
             &chars[len - 32..],
         ] {
-            piece.chunks_exact(4).for_each(&mut four);
+            piece.as_chunks::<4>().0.iter().for_each(&mut four);
         }
     }
     result.wrapping_add(result << (len & 31))

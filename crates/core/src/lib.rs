@@ -1,3 +1,4 @@
+pub mod binding;
 pub mod client;
 pub mod cookie;
 pub mod dns;
@@ -9,7 +10,10 @@ pub mod options;
 pub(crate) mod pool;
 pub mod profile;
 pub mod proxy;
+pub(crate) mod psl;
 pub mod quic;
+#[cfg(feature = "socks")]
+pub(crate) mod socks5;
 pub mod streaming;
 pub mod tls;
 pub(crate) mod util;

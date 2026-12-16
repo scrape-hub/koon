@@ -2,8 +2,8 @@ use std::borrow::Cow;
 
 use crate::Error;
 use crate::http2::config::{
-    ConnectionPing, HeaderCompression, HeadersPriority, Http2Config, PseudoHeader, SettingId,
-    WindowUpdateRule,
+    ConnectionPing, DataFraming, HeaderCompression, HeadersPriority, Http2Config, PseudoHeader,
+    SettingId, WindowUpdateRule,
 };
 use crate::quic::{QuicConfig, QuicStack};
 use crate::tls::config::{
@@ -11,14 +11,24 @@ use crate::tls::config::{
     TrustAnchorOrder,
 };
 
-use super::{BrowserProfile, HeaderFamily, LanguageSource, Os, check_platform, check_version};
+use super::releases::{
+    FIREFOX_SINCE_ANDROID_SCT, FIREFOX_SINCE_ECH_PADDING_FIX,
+    FIREFOX_SINCE_NATIVE_HTTPS_QUERY_ON_MACOS, FIREFOX_SINCE_NO_ECDSA_AES128_CBC,
+    FIREFOX_SINCE_NO_ECDSA_AES256_CBC, FIREFOX_SINCE_NO_FFDHE, FIREFOX_SINCE_PRIORITY_UPDATE,
+    FIREFOX_SINCE_QUIC_MLDSA, FIREFOX_SINCE_QUIC_MLDSA_DROPPED, FIREFOX_SINCE_QUIC_V2,
+    FIREFOX_SINCE_RESET_STREAM_AT, FIREFOX_SINCE_WEIGHTED_ACCEPT_LANGUAGE,
+};
+use super::{
+    BrowserProfile, HeaderFamily, LanguageSource, Os, check_platform, check_version, in_table_order,
+};
+use crate::client::headers::order_tables::FIREFOX_NAV;
 
 /// Firefox browser profile factory.
 ///
 /// The H2 fingerprint is identical across
 /// [`MIN_VERSION`](Self::MIN_VERSION)-[`LATEST_VERSION`](Self::LATEST_VERSION); the TLS and QUIC
-/// `ClientHello` and the Accept-Language weighting are version-dependent (see the version constants
-/// below).
+/// `ClientHello` and the Accept-Language weighting are version-dependent (the `[firefox.since]`
+/// table of `data/releases.toml`).
 pub struct Firefox;
 
 impl Firefox {
@@ -66,7 +76,7 @@ fn firefox_profile(major: u32, os: Os) -> BrowserProfile {
     }
     let tls = firefox_tls(major);
     let mut quic = firefox_quic(&tls, major);
-    quic.https_rr_doh_only = os == Os::MacOS && major <= 150;
+    quic.https_rr_doh_only = os == Os::MacOS && major < FIREFOX_SINCE_NATIVE_HTTPS_QUERY_ON_MACOS;
     BrowserProfile {
         farble_accept_language: false,
         multipart: Some(crate::BoundaryStyle::Gecko),
@@ -80,63 +90,40 @@ fn firefox_profile(major: u32, os: Os) -> BrowserProfile {
     }
 }
 
-const FIREFOX_CIPHER_LIST: &str = "\
-TLS_AES_128_GCM_SHA256:\
-TLS_CHACHA20_POLY1305_SHA256:\
-TLS_AES_256_GCM_SHA384:\
-TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256:\
-TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:\
-TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256:\
-TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256:\
-TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384:\
-TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384:\
-TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA:\
-TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA:\
-TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA:\
-TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA:\
-TLS_RSA_WITH_AES_128_GCM_SHA256:\
-TLS_RSA_WITH_AES_256_GCM_SHA384:\
-TLS_RSA_WITH_AES_128_CBC_SHA:\
-TLS_RSA_WITH_AES_256_CBC_SHA";
+const FIREFOX_CIPHERS: [(&str, u32); 17] = [
+    ("TLS_AES_128_GCM_SHA256", u32::MAX),
+    ("TLS_CHACHA20_POLY1305_SHA256", u32::MAX),
+    ("TLS_AES_256_GCM_SHA384", u32::MAX),
+    ("TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", u32::MAX),
+    ("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", u32::MAX),
+    ("TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256", u32::MAX),
+    ("TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256", u32::MAX),
+    ("TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384", u32::MAX),
+    ("TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", u32::MAX),
+    (
+        "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA",
+        FIREFOX_SINCE_NO_ECDSA_AES256_CBC,
+    ),
+    (
+        "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA",
+        FIREFOX_SINCE_NO_ECDSA_AES128_CBC,
+    ),
+    ("TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA", u32::MAX),
+    ("TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA", u32::MAX),
+    ("TLS_RSA_WITH_AES_128_GCM_SHA256", u32::MAX),
+    ("TLS_RSA_WITH_AES_256_GCM_SHA384", u32::MAX),
+    ("TLS_RSA_WITH_AES_128_CBC_SHA", u32::MAX),
+    ("TLS_RSA_WITH_AES_256_CBC_SHA", u32::MAX),
+];
 
-const FIREFOX_CIPHER_LIST_151: &str = "\
-TLS_AES_128_GCM_SHA256:\
-TLS_CHACHA20_POLY1305_SHA256:\
-TLS_AES_256_GCM_SHA384:\
-TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256:\
-TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:\
-TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256:\
-TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256:\
-TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384:\
-TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384:\
-TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA:\
-TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA:\
-TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA:\
-TLS_RSA_WITH_AES_128_GCM_SHA256:\
-TLS_RSA_WITH_AES_256_GCM_SHA384:\
-TLS_RSA_WITH_AES_128_CBC_SHA:\
-TLS_RSA_WITH_AES_256_CBC_SHA";
-
-const FIREFOX_SLIM_CIPHERS_VERSION: u32 = 151;
-
-const FIREFOX_CIPHER_LIST_154: &str = "\
-TLS_AES_128_GCM_SHA256:\
-TLS_CHACHA20_POLY1305_SHA256:\
-TLS_AES_256_GCM_SHA384:\
-TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256:\
-TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:\
-TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256:\
-TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256:\
-TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384:\
-TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384:\
-TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA:\
-TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA:\
-TLS_RSA_WITH_AES_128_GCM_SHA256:\
-TLS_RSA_WITH_AES_256_GCM_SHA384:\
-TLS_RSA_WITH_AES_128_CBC_SHA:\
-TLS_RSA_WITH_AES_256_CBC_SHA";
-
-const FIREFOX_SLIMMER_CIPHERS_VERSION: u32 = 154;
+fn firefox_cipher_list(major: u32) -> String {
+    let ciphers: Vec<&str> = FIREFOX_CIPHERS
+        .iter()
+        .filter(|&&(_, dropped_in)| major < dropped_in)
+        .map(|&(name, _)| name)
+        .collect();
+    ciphers.join(":")
+}
 
 const FIREFOX_SIGALGS: &str = "\
 ecdsa_secp256r1_sha256:\
@@ -151,11 +138,7 @@ rsa_pkcs1_sha512:\
 ecdsa_sha1:\
 rsa_pkcs1_sha1";
 
-const FIREFOX_CURVES: &str = "X25519MLKEM768:X25519:P-256:P-384:P-521:ffdhe2048:ffdhe3072";
-
-const FIREFOX_CURVES_156: &str = "X25519MLKEM768:X25519:P-256:P-384:P-521";
-
-const FIREFOX_NO_FFDHE_VERSION: u32 = 156;
+const FIREFOX_CURVES: &str = "X25519MLKEM768:X25519:P-256:P-384:P-521";
 
 const FIREFOX_EXTENSION_ORDER: &[u16] = &[
     0x0000, 0x0017, 0xff01, 0x000a, 0x000b, 0x0023, 0x0010, 0x0005, 0x0022, 0x0012, 0x0033, 0x002b,
@@ -168,28 +151,19 @@ const FIREFOX_DC_SIGALGS: &str =
 fn firefox_ech_grease(major: u32) -> EchGrease {
     EchGrease::Nss {
         name_len: 100,
-        legacy_padding: major < FIREFOX_ECH_PADDING_FIX_VERSION,
+        legacy_padding: major < FIREFOX_SINCE_ECH_PADDING_FIX,
     }
 }
 
-const FIREFOX_ECH_PADDING_FIX_VERSION: u32 = 155;
-
 fn firefox_tls(major: u32) -> TlsConfig {
-    let cipher_list = if major >= FIREFOX_SLIMMER_CIPHERS_VERSION {
-        FIREFOX_CIPHER_LIST_154
-    } else if major >= FIREFOX_SLIM_CIPHERS_VERSION {
-        FIREFOX_CIPHER_LIST_151
+    let curves = if major >= FIREFOX_SINCE_NO_FFDHE {
+        Cow::Borrowed(FIREFOX_CURVES)
     } else {
-        FIREFOX_CIPHER_LIST
-    };
-    let curves = if major >= FIREFOX_NO_FFDHE_VERSION {
-        FIREFOX_CURVES_156
-    } else {
-        FIREFOX_CURVES
+        Cow::Owned(format!("{FIREFOX_CURVES}:ffdhe2048:ffdhe3072"))
     };
     TlsConfig {
-        cipher_list: Cow::Borrowed(cipher_list),
-        curves: Cow::Borrowed(curves),
+        cipher_list: Cow::Owned(firefox_cipher_list(major)),
+        curves,
         sigalgs: Cow::Borrowed(FIREFOX_SIGALGS),
         alpn: vec![AlpnProtocol::Http2, AlpnProtocol::Http11],
         alps: None,
@@ -222,11 +196,9 @@ fn firefox_tls(major: u32) -> TlsConfig {
     }
 }
 
-const FIREFOX_ANDROID_SCT_VERSION: u32 = 155;
-
 fn firefox_tls_android(major: u32) -> TlsConfig {
     TlsConfig {
-        signed_cert_timestamps: major >= FIREFOX_ANDROID_SCT_VERSION,
+        signed_cert_timestamps: major >= FIREFOX_SINCE_ANDROID_SCT,
         ..firefox_tls(major)
     }
 }
@@ -273,6 +245,8 @@ fn firefox_http2() -> Http2Config {
         write_frames_individually: true,
         write_preface_alone: false,
         write_data_with_headers: false,
+        data_framing: DataFraming::Necko { chunk: 16_000 },
+        write_data_by_read: false,
         max_header_frame_size: Some(16_384),
         ping: Some(ConnectionPing::Idle {
             idle_ms: 58_000,
@@ -291,78 +265,60 @@ fn firefox_http2_android() -> Http2Config {
     }
 }
 
-const FIREFOX_QUIC_SIGALGS: &str = "\
-ecdsa_secp256r1_sha256:\
-ecdsa_secp384r1_sha384:\
-ecdsa_secp521r1_sha512:\
-ecdsa_sha1:\
-rsa_pss_rsae_sha256:\
-rsa_pss_rsae_sha384:\
-rsa_pss_rsae_sha512:\
-rsa_pkcs1_sha256:\
-rsa_pkcs1_sha384:\
-rsa_pkcs1_sha512:\
-rsa_pkcs1_sha1";
+const FIREFOX_QUIC_SIGALGS: [&str; 11] = [
+    "ecdsa_secp256r1_sha256",
+    "ecdsa_secp384r1_sha384",
+    "ecdsa_secp521r1_sha512",
+    "ecdsa_sha1",
+    "rsa_pss_rsae_sha256",
+    "rsa_pss_rsae_sha384",
+    "rsa_pss_rsae_sha512",
+    "rsa_pkcs1_sha256",
+    "rsa_pkcs1_sha384",
+    "rsa_pkcs1_sha512",
+    "rsa_pkcs1_sha1",
+];
 
-const FIREFOX_QUIC_SIGALGS_MLDSA: &str = "\
-ecdsa_secp256r1_sha256:\
-ecdsa_secp384r1_sha384:\
-ecdsa_secp521r1_sha512:\
-ecdsa_sha1:\
-rsa_pss_rsae_sha256:\
-rsa_pss_rsae_sha384:\
-rsa_pss_rsae_sha512:\
-mldsa44:\
-mldsa65:\
-mldsa87:\
-rsa_pkcs1_sha256:\
-rsa_pkcs1_sha384:\
-rsa_pkcs1_sha512:\
-rsa_pkcs1_sha1";
+const FIREFOX_QUIC_MLDSA_AT: usize = 7;
 
-const FIREFOX_QUIC_DC_SIGALGS: &str = "\
-ecdsa_secp256r1_sha256:\
-ecdsa_secp384r1_sha384:\
-ecdsa_secp521r1_sha512:\
-ecdsa_sha1";
+const MLDSA_SCHEMES: [&str; 3] = ["mldsa44", "mldsa65", "mldsa87"];
 
-const FIREFOX_QUIC_DC_SIGALGS_MLDSA: &str = "\
-ecdsa_secp256r1_sha256:\
-ecdsa_secp384r1_sha384:\
-ecdsa_secp521r1_sha512:\
-ecdsa_sha1:\
-mldsa44:\
-mldsa65:\
-mldsa87";
+const FIREFOX_QUIC_DC_SIGALGS: [&str; 4] = [
+    "ecdsa_secp256r1_sha256",
+    "ecdsa_secp384r1_sha384",
+    "ecdsa_secp521r1_sha512",
+    "ecdsa_sha1",
+];
 
-const FIREFOX_QUIC_MLDSA_VERSION: u32 = 156;
-
-const FIREFOX_QUIC_CURVES: &str = "X25519MLKEM768:X25519:P-256:P-384:P-521";
+fn firefox_quic_sigalgs(major: u32) -> (String, String) {
+    let mut sigalgs = FIREFOX_QUIC_SIGALGS.to_vec();
+    let mut dc_sigalgs = FIREFOX_QUIC_DC_SIGALGS.to_vec();
+    if (FIREFOX_SINCE_QUIC_MLDSA..FIREFOX_SINCE_QUIC_MLDSA_DROPPED).contains(&major) {
+        let tail = sigalgs.split_off(FIREFOX_QUIC_MLDSA_AT);
+        sigalgs.extend(MLDSA_SCHEMES);
+        sigalgs.extend(tail);
+        dc_sigalgs.extend(MLDSA_SCHEMES);
+    }
+    (sigalgs.join(":"), dc_sigalgs.join(":"))
+}
 
 const FIREFOX_QUIC_PERMUTED_EXTENSIONS: &[u16] = &[
     0x0000, 0x0005, 0x000a, 0x000d, 0x0010, 0x0017, 0x001b, 0x001c, 0x0022, 0x002a, 0x002b, 0x002d,
     0x0033, 0xff01,
 ];
 
-const FIREFOX_QUIC_V2_VERSION: u32 = 155;
-
-const FIREFOX_RESET_STREAM_AT_VERSION: u32 = 155;
-
 const FIREFOX_QUIC_EXTENSION_TAIL: &[u16] = &[0x0039, 0xfe0d];
 
 fn firefox_quic(tls: &TlsConfig, major: u32) -> QuicConfig {
-    let (sigalgs, dc_sigalgs) = if major == FIREFOX_QUIC_MLDSA_VERSION {
-        (FIREFOX_QUIC_SIGALGS_MLDSA, FIREFOX_QUIC_DC_SIGALGS_MLDSA)
-    } else {
-        (FIREFOX_QUIC_SIGALGS, FIREFOX_QUIC_DC_SIGALGS)
-    };
+    let (sigalgs, dc_sigalgs) = firefox_quic_sigalgs(major);
     QuicConfig {
         stack: QuicStack::Neqo,
-        quic_v2: major >= FIREFOX_QUIC_V2_VERSION,
-        reset_stream_at: major >= FIREFOX_RESET_STREAM_AT_VERSION,
+        quic_v2: major >= FIREFOX_SINCE_QUIC_V2,
+        reset_stream_at: major >= FIREFOX_SINCE_RESET_STREAM_AT,
+        priority_update: major >= FIREFOX_SINCE_PRIORITY_UPDATE,
         tls: Some(TlsConfig {
-            curves: Cow::Borrowed(FIREFOX_QUIC_CURVES),
-            sigalgs: Cow::Borrowed(sigalgs),
+            curves: Cow::Borrowed(FIREFOX_CURVES),
+            sigalgs: Cow::Owned(sigalgs),
             signed_cert_timestamps: false,
             extension_order: ExtensionOrder::PermutedWithTail {
                 permuted: FIREFOX_QUIC_PERMUTED_EXTENSIONS.to_vec(),
@@ -373,7 +329,7 @@ fn firefox_quic(tls: &TlsConfig, major: u32) -> QuicConfig {
                 CertCompression::Zstd,
                 CertCompression::Brotli,
             ],
-            delegated_credentials: Some(Cow::Borrowed(dc_sigalgs)),
+            delegated_credentials: Some(Cow::Owned(dc_sigalgs)),
             legacy_extensions_in_tls13: true,
             ..tls.clone()
         }),
@@ -401,8 +357,6 @@ fn firefox_quic(tls: &TlsConfig, major: u32) -> QuicConfig {
     }
 }
 
-pub(crate) const FIREFOX_WEIGHTED_ACCEPT_LANGUAGE_VERSION: u32 = 147;
-
 const ANDROID_RELEASE: &str = "17";
 
 fn firefox_headers(major: u32, os: Os) -> Vec<(String, String)> {
@@ -426,13 +380,13 @@ fn firefox_headers(major: u32, os: Os) -> Vec<(String, String)> {
 
     let accept_language = if os == Os::Android {
         "en-US"
-    } else if major >= FIREFOX_WEIGHTED_ACCEPT_LANGUAGE_VERSION {
+    } else if major >= FIREFOX_SINCE_WEIGHTED_ACCEPT_LANGUAGE {
         "en-US,en;q=0.9"
     } else {
         "en-US,en;q=0.5"
     };
 
-    vec![
+    let headers = vec![
         ("user-agent".into(), user_agent),
         (
             "accept".into(),
@@ -447,5 +401,6 @@ fn firefox_headers(major: u32, os: Os) -> Vec<(String, String)> {
         ("sec-fetch-user".into(), "?1".into()),
         ("priority".into(), "u=0, i".into()),
         ("te".into(), "trailers".into()),
-    ]
+    ];
+    in_table_order(headers, FIREFOX_NAV)
 }

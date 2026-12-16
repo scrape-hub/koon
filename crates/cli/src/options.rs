@@ -98,10 +98,14 @@ fn help(spec: &OptionSpec, flag: CliFlag) -> (String, String) {
 
 fn arg<S: FlagScope>(spec: &'static OptionSpec, flag: CliFlag) -> Arg {
     let (summary, long) = help(spec, flag);
-    let mut arg = Arg::new(spec.name)
-        .long(flag.long)
-        .help(summary)
-        .long_help(long);
+    let mut arg = Arg::new(spec.name).long(flag.long).help(summary);
+    if let Some(env) = flag.env {
+        arg = arg.env(env).hide_env_values(true).long_help(format!(
+            "{long} It can also come from the {env} environment variable, which other users of the machine cannot list."
+        ));
+    } else {
+        arg = arg.long_help(long);
+    }
     if let Some(short) = flag.short {
         arg = arg.short(short);
     }

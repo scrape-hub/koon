@@ -1,7 +1,7 @@
 mod context;
 mod fetch_metadata;
 mod order;
-mod order_tables;
+pub(crate) mod order_tables;
 mod preload;
 mod safari_map;
 mod util;
@@ -23,8 +23,7 @@ use order::{finalize_http1, finalize_multiplexed, order_headers, sonoma_order, s
 use order_tables::FIREFOX_PREFLIGHT;
 pub(crate) use preload::{Preload, preload_headers, render_preload};
 pub use util::header_value;
-pub(crate) use util::is_cors_preflight;
-use util::{content_length, cookie_header, merge_caller_headers, remove};
+use util::{content_length, cookie_header, remove};
 pub use websocket::{build_websocket, build_websocket_h2};
 
 impl Family {
@@ -58,14 +57,25 @@ pub(crate) enum PageRequest {
     #[default]
     Caller,
     ScriptNavigation,
-    Reload,
+    #[allow(dead_code)]
+    Reload {
+        bypass_cache: bool,
+    },
     Xhr {
         sync: bool,
     },
+    ServiceWorker,
+}
+
+impl PageRequest {
+    pub(crate) fn mode(self) -> Option<Mode> {
+        matches!(self, PageRequest::Xhr { .. }).then_some(Mode::Cors)
+    }
 }
 
 pub struct HeaderInput<'a> {
     pub profile: &'a BrowserProfile,
+    pub traits: &'a ProfileTraits,
     pub protocol: Protocol,
     pub method: &'a Method,
     pub uri: &'a Uri,
@@ -83,6 +93,27 @@ pub struct HeaderInput<'a> {
     pub accept_language: Option<&'a str>,
 }
 
+pub(crate) struct ProfileTraits {
+    pub(crate) safari: Option<crate::profile::SafariLayout>,
+    pub(crate) cookie_rules: crate::cookie::CookieRules,
+    template: Vec<(String, String)>,
+}
+
+impl ProfileTraits {
+    pub(crate) fn of(profile: &BrowserProfile) -> Self {
+        Self {
+            safari: (Family::of(profile) == Family::Safari)
+                .then(|| crate::profile::SafariLayout::of(profile)),
+            cookie_rules: cookie_rules(profile),
+            template: profile
+                .headers
+                .iter()
+                .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+                .collect(),
+        }
+    }
+}
+
 pub(crate) fn replace_accept_language(headers: &mut [(String, String)], value: &str) {
     if let Some((_, current)) = headers
         .iter_mut()
@@ -94,35 +125,6 @@ pub(crate) fn replace_accept_language(headers: &mut [(String, String)], value: &
 
 pub(crate) fn build(input: &HeaderInput) -> (Vec<(String, String)>, Option<HeaderDict>) {
     let family = Family::of(input.profile);
-    let mut caller = merge_caller_headers(input.client_headers, input.request_headers);
-    let firefox_preflight = family == Family::Firefox
-        && is_cors_preflight(input.method, input.client_headers, input.request_headers);
-    if firefox_preflight {
-        caller.retain(|(name, _)| {
-            FIREFOX_PREFLIGHT_CALLER.contains(&name.to_ascii_lowercase().as_str())
-        });
-    }
-    let caller_value = |name: &str| header_value(&caller, name);
-
-    let mut headers: Vec<(String, String)> = input
-        .profile
-        .headers
-        .iter()
-        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-        .collect();
-    if let Some(language) = input.accept_language {
-        replace_accept_language(&mut headers, language);
-    }
-    let safari_layout =
-        (family == Family::Safari).then(|| crate::profile::SafariLayout::of(input.profile));
-    if safari_layout
-        .is_some_and(|l| l.stack == crate::profile::SafariStack::Sonoma && l.fetch_metadata)
-        && input.protocol == Protocol::Http3
-        && header_value(&headers, "priority").is_none()
-    {
-        headers.push(("priority".into(), "u=0, i".into()));
-    }
-
     let derived;
     let context = match input.context {
         Some(context) => context,
@@ -139,15 +141,37 @@ pub(crate) fn build(input: &HeaderInput) -> (Vec<(String, String)>, Option<Heade
             &derived
         }
     };
+    let preflight = context.preflight;
+    let firefox_preflight = family == Family::Firefox && preflight;
+    let mut caller = std::borrow::Cow::Borrowed(&context.caller);
+    if firefox_preflight {
+        caller.to_mut().retain(|(name, _)| {
+            FIREFOX_PREFLIGHT_CALLER.contains(&name.to_ascii_lowercase().as_str())
+        });
+    }
+    let caller = &*caller;
+    let caller_value = |name: &str| header_value(caller, name);
+
+    let mut headers = input.traits.template.clone();
+    if let Some(language) = input.accept_language {
+        replace_accept_language(&mut headers, language);
+    }
+    let safari_layout = input.traits.safari;
+    if safari_layout
+        .is_some_and(|l| l.stack == crate::profile::SafariStack::Sonoma && l.fetch_metadata)
+        && input.protocol == Protocol::Http3
+        && header_value(&headers, "priority").is_none()
+    {
+        headers.push(("priority".into(), "u=0, i".into()));
+    }
+
     let mode = if firefox_preflight {
         Mode::Cors
     } else {
         context.mode
     };
-    if family == Family::Chromium
-        && is_cors_preflight(input.method, input.client_headers, input.request_headers)
-    {
-        let mut headers = chromium_preflight(input, &caller, context);
+    if family == Family::Chromium && preflight {
+        let mut headers = chromium_preflight(input, caller, context);
         match input.protocol {
             Protocol::Http1 => {
                 let casing = [
@@ -192,7 +216,10 @@ pub(crate) fn build(input: &HeaderInput) -> (Vec<(String, String)>, Option<Heade
     }
 
     let mut hints = AddedHints::default();
-    if family == Family::Chromium && context.frame.as_ref().is_some_and(|f| f.worker) {
+    if family == Family::Chromium
+        && (context.frame.as_ref().is_some_and(|f| f.worker)
+            || context.page_request == PageRequest::ServiceWorker)
+    {
         headers.retain(|(name, _)| client_hints::Hint::from_header(name).is_none());
     } else if let (Family::Chromium, true, Some(state)) = (family, secure, input.client_hints) {
         hints = add_client_hints(&mut headers, input, state, mode, context);
@@ -252,7 +279,7 @@ pub(crate) fn build(input: &HeaderInput) -> (Vec<(String, String)>, Option<Heade
         }
     }
     if family == Family::Safari && mode == Mode::Cors {
-        safari_map::add_fetch_headers(&mut headers, &caller);
+        safari_map::add_fetch_headers(&mut headers, caller);
     }
     if let Some(origin) = &context.own_origin {
         headers.push(("origin".into(), origin.clone()));
@@ -286,17 +313,17 @@ pub(crate) fn build(input: &HeaderInput) -> (Vec<(String, String)>, Option<Heade
     }
 
     if family == Family::OkHttp {
-        apply_okhttp_quirks(&mut headers, input, &caller, &mut custom_casing);
+        apply_okhttp_quirks(&mut headers, input, caller, &mut custom_casing);
     }
     if family == Family::Firefox {
-        apply_firefox_quirks(&mut headers, input, &caller);
+        apply_firefox_quirks(&mut headers, input, caller);
     }
 
     let restarted = input.restarted && hints.any && mode != Mode::Cors;
     if firefox_preflight {
         sort_into(&mut headers, FIREFOX_PREFLIGHT);
     } else {
-        order_headers(&mut headers, family, context, &caller, &hints, restarted);
+        order_headers(&mut headers, family, context, caller, &hints, restarted);
     }
     let mut safari_dict = None;
     if let Some(layout) = safari_layout {
@@ -306,12 +333,12 @@ pub(crate) fn build(input: &HeaderInput) -> (Vec<(String, String)>, Option<Heade
         } else {
             let (order, dict) = safari_map::order(&safari_map::SafariRequest {
                 headers: &headers,
-                caller: &caller,
+                caller,
                 method: input.method,
                 uri: input.uri,
                 mode,
                 sync_xhr: context.page_request == PageRequest::Xhr { sync: true },
-                reload: context.page_request == PageRequest::Reload,
+                reload: matches!(context.page_request, PageRequest::Reload { .. }),
                 secure,
                 body: input.body_len.is_some(),
                 ios: layout.ios,
@@ -323,18 +350,18 @@ pub(crate) fn build(input: &HeaderInput) -> (Vec<(String, String)>, Option<Heade
             safari_dict = Some(dict);
         }
     }
-    if family == Family::Firefox && header_value(&headers, "sec-fetch-mode") == Some("no-cors") {
-        if let Some(at) = headers
+    if family == Family::Firefox
+        && header_value(&headers, "sec-fetch-mode") == Some("no-cors")
+        && let Some(at) = headers
             .iter()
             .position(|(k, _)| k == "sec-fetch-storage-access")
-        {
-            let header = headers.remove(at);
-            let slot = headers
-                .iter()
-                .position(|(k, _)| k == "referer")
-                .unwrap_or(at.min(headers.len()));
-            headers.insert(slot, header);
-        }
+    {
+        let header = headers.remove(at);
+        let slot = headers
+            .iter()
+            .position(|(k, _)| k == "referer")
+            .unwrap_or(at.min(headers.len()));
+        headers.insert(slot, header);
     }
     match input.protocol {
         Protocol::Http1 => finalize_http1(family, input, &custom_casing, &mut headers),

@@ -7,6 +7,156 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-17
+
+### Security
+
+- A compressed certificate (RFC 8879) is decoded only up to the length the
+  handshake announces. A few hundred bytes of brotli could decode to gigabytes
+  before, so any TLS server could exhaust the client's memory.
+- Python and R allocate the length a gzip or zstd body announces only when its
+  input could decode to that much, so a few bytes that claim 100 MiB no longer
+  allocate it first. R reports a body its memory cannot hold as an error.
+- `koon proxy` can take its credentials from the `KOON_PROXY_AUTH` and
+  `KOON_PROXY` environment variables instead of `--auth` and `--proxy` (which
+  may carry `user:pass@`). Other users of the machine can read a command line
+  but not these variables. The flags keep working.
+
+### Performance and memory
+
+- HTML pages that koon checks for a bot protection challenge (navigations, by
+  default) are decompressed once. In Python a 31 KB Brotli page that decodes to
+  200 KB costs about a fifth more CPU than with `solve_challenges=False`; it
+  cost almost twice as much before.
+- Cookies: a request's Cookie header is built from the cookies of its host and
+  its parent domains instead of the whole jar (1.5 instead of 14 microseconds
+  with 3300 cookies), and a response with `Set-Cookie` counts only the domains
+  it set (with 3300 cookies and 100 requests at once, 80 instead of 339
+  microseconds of CPU per request).
+- koon parses only the root certificates a verification needs: the first
+  verified connection of a process spends 0.2 ms on the root store instead of 5.
+- Python's and Node's async streams hand over a chunk that has already arrived
+  without a trip through the event loop: reading 64 MiB in Python takes 0.016 s
+  of CPU instead of 0.22. Node sends a request without an `AbortSignal` in one
+  native call, and Python uploads `bytes` and `str` bodies without copying them.
+- Large bodies: Python and R decode a gzip or zstd body that states its decoded
+  length straight into the `bytes` object or raw vector they return, Python
+  without the GIL (a 90 MiB download adds 92 MB at its peak instead of 182), and
+  `StreamingResponse::collect_body` reserves the Content-Length it is told
+  (Python's `stream.collect()` of 90 MiB: 181 MB instead of 219).
+- gzip and deflate bodies decode with zlib-rs instead of miniz_oxide: 90 MiB of
+  HTML-like text in 154 ms instead of 256.
+- `blocked_by` scans a page once, without a lowercase copy of it first.
+- The CLI binary is 2.9 MB smaller (8.5 instead of 11.4 MB on Windows): it is
+  built with `panic = "abort"`.
+- Building from source compiles fewer crates: 13 fewer because koon reads the
+  system's nameserver without `hickory-resolver` (Windows, Linux and macOS
+  answer as before), and 20 fewer because it writes its own DNS messages, SOCKS5
+  handshakes and public suffix lookups instead of using hickory-proto,
+  tokio-socks and psl. BoringSSL builds without bindgen, libclang or Go.
+- `koon proxy`: its leaf certificates share one key pair, so a new host costs no
+  key generation, and a decoded chunk goes out in one TLS record instead of
+  three.
+
+### Added
+
+- Profiles for Firefox 162 (`firefox162`; `firefox` without a version is now
+  162), Edge 159, Opera 142 and Brave 1.101 (all Chromium 159), Samsung Browser
+  31 and Opera for Android 104.
+- Samsung Browser 31 reports its new name, `Samsung Browser`, in client hints
+  and accepts zstd. Opera for Android 104 puts Chromium first in its brand list
+  and sends Chrome's HTTP/2 settings.
+- When a server leaves an intermediate certificate out of its chain, koon
+  fetches it from the URL in the certificate's Authority Information Access
+  extension, as Chrome does, through the request's proxy (#19). Such servers
+  failed verification before.
+- Firefox 162 profiles send each request's priority over HTTP/3 in a
+  PRIORITY_UPDATE frame, as the browser does.
+- `StreamingResponse::collect_raw`, `decode_collected`, `decoded_len`,
+  `content_encoding` and `decode_into`, with which a binding reads a compressed
+  body into a buffer of its own.
+
+### Changed
+
+- `chrome` without a version is now Chrome 159, the version Google's updater
+  installs on new machines. Chrome 158 and 159 and Brave report the full
+  versions of their latest releases in client hints.
+- Building from source needs Rust 1.95 (before: 1.85, and 1.88 for the Node
+  addon).
+- A rejected server certificate says why, for example
+  `TLS error: [CERTIFICATE_VERIFY_FAILED] certificate has expired`, so an
+  expired certificate, a wrong host name and a missing intermediate no longer
+  look the same (#19). In Rust this is the new `Error::Certificate`; the code
+  stays `TLS_ERROR`.
+- `koon verify` checks more profiles: Firefox for Android 135 to 145, and over
+  QUIC also Opera 124 to 135, Edge 135 to 152 and Firefox 135 to 154. It matches
+  a profile to a reference by the fingerprint the profile sends.
+- The TLS session cache keeps 1024 hosts, as Chromium's does, instead of 2000.
+- Custom profiles: a Safari User-Agent with a version no Safari has (19 to 25,
+  or `Version/18` without a minor version on macOS) is treated as the newest
+  Safari release at or below it, and HTTP/2 PRIORITY frames declared in
+  `priorities` go out with the connection's first frames, as older Firefox
+  versions sent them, instead of with the first request. Built-in profiles are
+  not affected.
+
+### Fixed
+
+- Challenge pages are cleared for hosts with non-ASCII letters and for URLs
+  with spaces. The check parsed such URLs more strictly than the request did
+  and skipped them.
+- HTTP/2 uploads cut DATA frames and TLS records like the profile's browser:
+  Chrome sends 16375-byte frames that each fill one record, Firefox ends frames
+  at the edges of its 32 KiB request buffer, Safari writes full records
+  (reading 128 KiB at a time from macOS 15 and iOS 18 on), and OkHttp writes
+  8 KiB segments. Every profile used to send 16384-byte frames, each split over
+  two records.
+- Firefox profiles honour a server's record size limit (RFC 8449) and accept a
+  delegated credential (RFC 9345). They only advertised both before, so a
+  server that used either could break the connection.
+- Firefox profiles send ECH GREASE as Firefox does: 240 bytes of padding to an
+  IP address instead of 144, and random bytes in `enc` instead of an X25519 key,
+  whose top bit is never set (Firefox sets it in about half of its
+  connections).
+- Firefox profiles acknowledge HTTP/3 packets as Firefox does, once a round trip
+  has passed since the last acknowledgement. They waited for the 20 ms delay
+  timer before, so servers saw late acknowledgements and probed with PINGs.
+- WebSockets offer `permessage-deflate` as the browser does (Chrome, Edge,
+  Opera, Brave, Firefox and OkHttp; Safari offers no extension) and compress
+  their messages once the server accepts it. The handshake lacked the
+  `Sec-WebSocket-Extensions` header that every browser sends.
+- A full TLS session, QUIC token or Alt-Svc cache drops its least recently used
+  host instead of all of them. A long run past 256 HTTP/3 hosts made every
+  known host connect like a first visit again, without its remembered RTT,
+  settings and tickets.
+- Whether the first request on a new HTTP/3 connection may use the QPACK
+  dynamic table no longer depends on how busy the machine is.
+- HTTP/2: a streamed body of known length ends with its last DATA frame instead
+  of an extra empty one, a 1xx response or a 2xx answer to CONNECT may carry a
+  Content-Length, and a long-lived connection is closed only after 100 empty
+  DATA frames in a row, not 100 in all.
+- HTTP/2 fixes from upstream h2: a reset stream drops its buffered data and is
+  freed, control frames no longer wait behind a stalled upload, an error GOAWAY
+  keeps its reason when the connection closes while idle, the 1xx responses
+  buffered per stream are capped, and push promises a GOAWAY cancelled are
+  dropped.
+- HTTP/3 fixes from upstream h3: a request body is written in full before its
+  stream ends (a write cut off by a timeout could truncate a frame or close the
+  connection), a response with a duplicate or misplaced pseudo-header, a frame
+  too short or too many unknown frames is rejected as RFC 9114 requires, and a
+  cut-off DATA frame is reported as an unexpected end.
+- QUIC fixes from quinn 0.11.19: a connection ID leak, a stream that could
+  stall after a cancelled read, and panics on unusual ACK delays and loss
+  timing. QUIC sends DATA_BLOCKED and STREAM_DATA_BLOCKED when flow control
+  stalls it, as Chrome and Firefox do, and rejects a final stream size below the
+  data already received.
+- `blocked_by` names Cloudflare's precursor page `cloudflare`: an error page
+  whose script checks the browser with Cloudflare and then reloads, such as
+  Quora's sign-in wall on some networks.
+- `Client::load_session` keeps the jar's limits (180 cookies per domain, 3300 in
+  all) like every other way into it.
+- R: streaming responses have `bytes_sent` and `bytes_received`, as documented,
+  and Ctrl-C interrupts WebSocket, streaming, proxy and `verify` calls.
+
 ## [2.3.0] - 2026-12-01
 
 Mostly speed and memory: many requests at once run four to six times as fast

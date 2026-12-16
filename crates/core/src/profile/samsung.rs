@@ -1,19 +1,18 @@
 use crate::Error;
 
 use super::chrome::{
-    ANDROID_DEVICE, BrandListKind, CHROMIUM_ACCEPT_ENCODING_NO_ZSTD, ChromiumHeaders,
-    ChromiumUaClientHints, chrome_http2, chromium_brand_list, chromium_headers, chromium_tls,
-    chromium_ua_client_hints_on, set_header,
+    BrandVersion, Brands, ChromiumRelease, ChromiumVariant, Device, HintOverrides, chromium_profile,
 };
-use super::{
-    BrowserProfile, HeaderFamily, LanguageSource, NetworkQuality, Os, last_row, table_version,
+use super::releases::{
+    SAMSUNG_SINCE_DEVICE_LANGUAGE, SAMSUNG_SINCE_RENAMED_BRAND, SAMSUNG_SINCE_ZSTD,
 };
+use super::{BrowserProfile, LanguageSource, NetworkQuality, Os, last_row, table_version};
 
 /// Samsung Internet for Android profile factory.
 ///
-/// Sends Chrome on Android's TLS/HTTP2/header fingerprint with its own User-Agent, brands and
-/// `Accept-Encoding` without zstd. Never uses HTTP/3 or a Finch field trial. Device client hints
-/// report a Galaxy A33 5G, not the Pixel of the other Android profiles.
+/// Sends Chrome on Android's TLS/HTTP2/header fingerprint with its own User-Agent and brands, and up
+/// to 30 an `Accept-Encoding` without zstd. Never uses HTTP/3 or a Finch field trial. Device client
+/// hints report a Galaxy A33 5G, not the Pixel of the other Android profiles.
 pub struct Samsung;
 
 pub(super) use super::releases::SAMSUNG_CHROMIUM;
@@ -21,11 +20,7 @@ pub(super) use super::releases::SAMSUNG_CHROMIUM;
 const GALAXY_A33_MODEL: &str = "SM-A336B";
 const GALAXY_A33_PLATFORM_VERSION: &str = "15.0.0";
 
-const GALAXY_A33_MEMORY_MIB: u64 = 4 * 1024;
-
-const GALAXY_A33_PIXEL_RATIO: f32 = 2.8125;
-
-const GALAXY_A33_VIEWPORT_PX: (u32, u32) = (1080, 1916);
+const GALAXY_A33: Device = Device::new(4 * 1024, 2.8125, (1080, 1916));
 
 const SAMSUNG_NETWORK_QUALITY: NetworkQuality = NetworkQuality {
     navigation: (100, u32::MAX),
@@ -66,64 +61,73 @@ impl Samsung {
     }
 }
 
+const SAMSUNG: ChromiumVariant = ChromiumVariant {
+    brand: "Samsung Internet",
+    brands: Brands::Grease,
+    brand_version: BrandVersion::MajorMinor,
+    ua_infix: Some("SamsungBrowser/"),
+    ua_suffix: None,
+    ua_suffix_android: None,
+    jxl: true,
+    signed_exchange: true,
+    zstd: false,
+    accept_language: "en-US,en",
+    sec_gpc: false,
+    language: samsung_language,
+    farble_accept_language: false,
+    quic: false,
+    field_trials: false,
+    device: galaxy_a33,
+    hints: HintOverrides {
+        full_version_is_chromium: true,
+        model: Some(GALAXY_A33_MODEL),
+        platform_version: Some(GALAXY_A33_PLATFORM_VERSION),
+        network_quality: Some(SAMSUNG_NETWORK_QUALITY),
+        ..HintOverrides::NONE
+    },
+    http2_without_push: false,
+};
+
+fn galaxy_a33(_: Os) -> Option<Device> {
+    Some(GALAXY_A33)
+}
+
+fn samsung_language(_: Os) -> LanguageSource {
+    LanguageSource::Samsung
+}
+
+fn samsung_device_language(_: Os) -> LanguageSource {
+    LanguageSource::SamsungDevice
+}
+
 fn samsung_profile(row: (u32, u32, &'static str, &'static str)) -> BrowserProfile {
-    let (_, chromium, full, chromium_full) = row;
-    let brand_version = full.splitn(3, '.').take(2).collect::<Vec<_>>().join(".");
-    let mut headers = chromium_headers(ChromiumHeaders {
-        os: Os::Android,
+    let (major, chromium, full, chromium_full) = row;
+    let device_language = major >= SAMSUNG_SINCE_DEVICE_LANGUAGE;
+    let variant = ChromiumVariant {
+        brand: if major >= SAMSUNG_SINCE_RENAMED_BRAND {
+            "Samsung Browser"
+        } else {
+            SAMSUNG.brand
+        },
+        zstd: major >= SAMSUNG_SINCE_ZSTD,
+        accept_language: if device_language {
+            "en-US,en;q=0.9"
+        } else {
+            SAMSUNG.accept_language
+        },
+        language: if device_language {
+            samsung_device_language
+        } else {
+            samsung_language
+        },
+        ..SAMSUNG
+    };
+    let release = ChromiumRelease {
         chromium_major: chromium,
-        brand: "Samsung Internet",
-        brand_major: chromium,
-        ua_product: "",
-    });
-    set_header(
-        &mut headers,
-        "sec-ch-ua",
-        chromium_brand_list(
-            chromium,
-            "Samsung Internet",
-            &brand_version,
-            &chromium.to_string(),
-            BrandListKind::Short,
-        ),
-    );
-    if let Some(ua) = headers.iter().find(|(k, _)| k == "user-agent") {
-        let ua = ua.1.replace(
-            "(KHTML, like Gecko) Chrome/",
-            &format!("(KHTML, like Gecko) SamsungBrowser/{brand_version} Chrome/"),
-        );
-        set_header(&mut headers, "user-agent", ua);
-    }
-    set_header(
-        &mut headers,
-        "accept-encoding",
-        CHROMIUM_ACCEPT_ENCODING_NO_ZSTD,
-    );
-    set_header(&mut headers, "accept-language", "en-US,en");
-    let mut hints = chromium_ua_client_hints_on(ChromiumUaClientHints {
-        os: Os::Android,
-        chromium_major: chromium,
-        brand: "Samsung Internet",
+        brand_major: major,
         brand_full: full,
         chromium_full,
-        device: Some(ANDROID_DEVICE),
-    });
-    hints.full_version = chromium_full.to_string();
-    hints.model = GALAXY_A33_MODEL.to_string();
-    hints.platform_version = GALAXY_A33_PLATFORM_VERSION.to_string();
-    hints.device_memory_mib = GALAXY_A33_MEMORY_MIB;
-    hints.device_pixel_ratio = GALAXY_A33_PIXEL_RATIO;
-    hints.viewport_px = GALAXY_A33_VIEWPORT_PX;
-    hints.network_quality = Some(SAMSUNG_NETWORK_QUALITY);
-    BrowserProfile {
-        farble_accept_language: false,
-        multipart: Some(crate::BoundaryStyle::WebKit),
-        language_source: Some(LanguageSource::Samsung),
-        header_family: Some(HeaderFamily::Chromium),
-        ua_client_hints: Some(hints),
-        quic: None,
-        tls: chromium_tls(chromium, None),
-        http2: chrome_http2(),
-        headers,
-    }
+        opera: None,
+    };
+    chromium_profile(&variant, &release, Os::Android, None)
 }

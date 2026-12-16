@@ -24,7 +24,6 @@ from koon._adapter import (
     browser_multipart,
     caller_headers,
     http_version,
-    response_headers,
     unescape_httpx,
 )
 from koon._adapter import client_options as _client_options
@@ -125,12 +124,9 @@ def _response(resp, stream, request: httpx.Request) -> httpx.Response:
     if resp._redirect is not None:
         request.extensions[_REDIRECT] = resp._redirect
     decoded = resp._decode_content()
-    headers = [
-        (name.encode(), value.encode()) for name, value in response_headers(resp.headers, decoded)
-    ]
     return httpx.Response(
         resp.status,
-        headers=headers,
+        headers=resp._wire_headers(decoded),
         stream=stream,
         extensions={"http_version": http_version(resp.version).encode("ascii")},
     )

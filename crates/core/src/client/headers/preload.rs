@@ -18,12 +18,7 @@ pub(crate) fn preload_headers(
     preload: &Preload,
     profile: &[(String, String)],
 ) -> Vec<(String, String)> {
-    let from_profile = |name: &str| {
-        profile
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.clone())
-    };
+    let from_profile = |name: &str| super::header_value(profile, name).map(str::to_string);
     if preload.family == Family::Firefox {
         return firefox_preload_headers(preload, profile);
     }
@@ -56,10 +51,9 @@ pub(crate) fn preload_headers(
     headers
 }
 
-const FIREFOX_STORAGE_ACCESS_FROM: u32 = 147;
-
 pub(super) fn firefox_sends_storage_access(profile: &[(String, String)]) -> bool {
-    firefox_major(profile).is_some_and(|major| major >= FIREFOX_STORAGE_ACCESS_FROM)
+    firefox_major(profile)
+        .is_some_and(|major| major >= crate::profile::releases::FIREFOX_SINCE_STORAGE_ACCESS)
 }
 
 fn firefox_major(profile: &[(String, String)]) -> Option<u32> {
@@ -78,16 +72,13 @@ fn firefox_preload_headers(
     preload: &Preload,
     profile: &[(String, String)],
 ) -> Vec<(String, String)> {
-    let from_profile = |name: &str| {
-        profile
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.clone())
-    };
+    let from_profile = |name: &str| super::header_value(profile, name).map(str::to_string);
     let major = firefox_major(profile);
     let accept = match preload.destination {
         "style" => "text/css,*/*;q=0.1".to_string(),
-        "image" if major.is_some_and(|m| m >= 158) => {
+        "image"
+            if major.is_some_and(|m| m >= crate::profile::releases::FIREFOX_SINCE_IMAGE_JXL) =>
+        {
             "image/avif,image/jxl,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5".into()
         }
         "image" => "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5".into(),

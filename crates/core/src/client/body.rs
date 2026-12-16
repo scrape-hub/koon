@@ -1,5 +1,7 @@
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::{Buf, Bytes};
 use tokio::task::JoinHandle;
@@ -11,7 +13,7 @@ use crate::pool::{ConnInfo, ConnectionPool, PoolKey};
 use super::connection::BoxedIo;
 use super::h3::H3Lease;
 
-const MAX_PREALLOCATED_BODY: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_PREALLOCATED_BODY: u64 = 8 * 1024 * 1024;
 
 pub enum ExchangeError {
     NotSent(Error),
@@ -114,28 +116,23 @@ pub enum BodyStream {
     Http1(Box<Http1Body>),
     Http2(Box<Http2Body>),
     Http3(Box<Http3Body>),
-    Prefixed(std::collections::VecDeque<Bytes>, Box<BodyStream>),
 }
 
 impl BodyStream {
     pub async fn next(&mut self) -> Result<Option<Bytes>, Error> {
         match self {
             Self::Empty => Ok(None),
-            Self::Prefixed(read, rest) => match read.pop_front() {
-                Some(chunk) => Ok(Some(chunk)),
-                None => Box::pin(rest.next()).await,
-            },
             Self::Http1(body) => {
                 let Http1Body { reader, state, .. } = body.as_mut();
                 if let Some(chunk) = reader.next_body_chunk(state).await? {
                     return Ok(Some(chunk));
                 }
-                if let Self::Http1(body) = std::mem::replace(self, Self::Empty) {
-                    if let Some(ret) = body.reuse {
-                        let (conn, rest) = body.reader.into_parts();
-                        if rest.is_empty() {
-                            ret.pool.put_h1(ret.key, conn, ret.info);
-                        }
+                if let Self::Http1(body) = std::mem::replace(self, Self::Empty)
+                    && let Some(ret) = body.reuse
+                {
+                    let (conn, rest) = body.reader.into_parts();
+                    if rest.is_empty() {
+                        ret.pool.put_h1(&ret.key, conn, ret.info);
                     }
                 }
                 Ok(None)
@@ -164,14 +161,104 @@ impl BodyStream {
             },
         }
     }
+}
 
-    pub async fn collect(&mut self, size_hint: Option<u64>, max: u64) -> Result<Vec<u8>, Error> {
+pub(crate) struct Delivery {
+    stream: BodyStream,
+    ahead: VecDeque<Bytes>,
+    ahead_len: usize,
+    delivered: u64,
+    total: Arc<AtomicU64>,
+}
+
+impl Delivery {
+    pub(crate) fn new(stream: BodyStream, total: Arc<AtomicU64>) -> Self {
+        Self {
+            stream,
+            ahead: VecDeque::new(),
+            ahead_len: 0,
+            delivered: 0,
+            total,
+        }
+    }
+
+    pub(crate) const fn delivered(&self) -> u64 {
+        self.delivered
+    }
+
+    pub(crate) const fn ahead(&self) -> &VecDeque<Bytes> {
+        &self.ahead
+    }
+
+    pub(crate) const fn ahead_len(&self) -> usize {
+        self.ahead_len
+    }
+
+    pub(crate) async fn push_ahead(&mut self) -> Result<bool, Error> {
+        let Some(chunk) = self.stream.next().await? else {
+            return Ok(false);
+        };
+        self.ahead_len += chunk.len();
+        self.ahead.push_back(chunk);
+        Ok(true)
+    }
+
+    pub(crate) async fn next(&mut self) -> Result<Option<Bytes>, Error> {
+        let chunk = match self.ahead.pop_front() {
+            Some(chunk) => {
+                self.ahead_len -= chunk.len();
+                chunk
+            }
+            None => match self.stream.next().await? {
+                Some(chunk) => chunk,
+                None => return Ok(None),
+            },
+        };
+        self.count(chunk.len());
+        Ok(Some(chunk))
+    }
+
+    pub(crate) fn skip_ahead(&mut self) {
+        let skipped = self.ahead_len;
+        self.ahead.clear();
+        self.ahead_len = 0;
+        self.count(skipped);
+    }
+
+    pub(crate) fn skip_ahead_prefix(&mut self, mut len: usize) {
+        let skipped = len.min(self.ahead_len);
+        while len > 0 {
+            let Some(chunk) = self.ahead.front_mut() else {
+                break;
+            };
+            if chunk.len() > len {
+                let _ = chunk.split_to(len);
+                break;
+            }
+            len -= chunk.len();
+            self.ahead.pop_front();
+        }
+        self.ahead_len -= skipped;
+        self.count(skipped);
+    }
+
+    fn count(&mut self, bytes: usize) {
+        self.delivered += bytes as u64;
+        self.total.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) async fn collect(
+        &mut self,
+        size_hint: Option<u64>,
+        max: u64,
+        budget: Option<&super::page_limits::Budget>,
+    ) -> Result<Vec<u8>, Error> {
         let capacity = size_hint.map_or(0, |n| n.min(max).min(MAX_PREALLOCATED_BODY) as usize);
         let mut out = Vec::with_capacity(capacity);
         let mut total: u64 = 0;
         while let Some(chunk) = self.next().await? {
             total += chunk.len() as u64;
-            if total > max {
+            if total > max || budget.is_some_and(|budget| !budget.take(chunk.len() as u64)) {
                 return Err(Error::ResponseTooLarge(max));
             }
             if let (true, Some(declared)) = (
@@ -197,13 +284,4 @@ pub struct ResponseParts {
     pub head_bytes: u64,
     pub head_at: std::time::Instant,
     pub body: BodyStream,
-}
-
-impl ResponseParts {
-    pub fn content_length(&self) -> Option<u64> {
-        super::headers::header_value(&self.headers, "content-length")?
-            .trim()
-            .parse()
-            .ok()
-    }
 }

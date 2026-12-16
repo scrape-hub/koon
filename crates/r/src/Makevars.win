@@ -37,6 +37,7 @@ $(STATLIB):
 	AR_$(subst -,_,$(TARGET))=ar \
 	BINDGEN_EXTRA_CLANG_ARGS="$(BINDGEN_ARGS)" \
 		cargo build --lib --release --manifest-path=./rust/Cargo.toml --target $(TARGET) --target-dir $(TARGET_DIR)
+	test -n "$$KOON_R_SKIP_DOCUMENT" || \
 	PATH="$(CARGO_BIN):$(RTOOLS_MINGW)/bin:/c/PROGRA~1/Git/cmd:$(PATH)" \
 	CC_$(subst -,_,$(TARGET))=gcc \
 	CXX_$(subst -,_,$(TARGET))=g++ \

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,7 +19,9 @@ use h3::fingerprint as h3fp;
 use super::config::{QuicConfig, QuicStack};
 use crate::error::Error;
 use crate::http2::config::PseudoHeader;
+use crate::proxy::ProxyConfig;
 use crate::tls::config::TlsConfig;
+use crate::tls::connector::MissingIssuers;
 use crate::util::GrowingLru;
 
 const SESSION_CACHE_SIZE: usize = 256;
@@ -83,9 +84,11 @@ pub struct QuicSetup {
     session_resumption: bool,
     tls: Arc<TlsConfig>,
     http3: h3fp::ClientFingerprint,
-    peer_settings: Mutex<HashMap<String, h3fp::PeerSettings>>,
+    peer_settings: Mutex<GrowingLru<String, h3fp::PeerSettings>>,
 
-    server_rtts: Mutex<HashMap<(String, u16), Duration>>,
+    server_rtts: Mutex<GrowingLru<(String, u16), Duration>>,
+
+    issuers: Option<MissingIssuers>,
 }
 
 impl QuicSetup {
@@ -93,11 +96,12 @@ impl QuicSetup {
         config: &QuicConfig,
         tcp_tls: &TlsConfig,
         session_resumption: bool,
+        issuers: Option<MissingIssuers>,
     ) -> Result<Self, Error> {
         let mut tls = config.tls.clone().unwrap_or_else(|| tcp_tls.clone());
         tls.danger_accept_invalid_certs = tcp_tls.danger_accept_invalid_certs;
         let tls = Arc::new(tls);
-        crypto_config(&tls, Arc::new(NoSessionCache))?;
+        crypto_config(&tls, Arc::new(NoSessionCache), None)?;
         Ok(Self {
             config: config.clone(),
             endpoint: endpoint_config(config)?,
@@ -106,8 +110,9 @@ impl QuicSetup {
             session_resumption: session_resumption && config.session_resumption,
             tls,
             http3: client_fingerprint(config),
-            peer_settings: Mutex::default(),
-            server_rtts: Mutex::default(),
+            peer_settings: Mutex::new(GrowingLru::new(SESSION_CACHE_SIZE)),
+            server_rtts: Mutex::new(GrowingLru::new(SESSION_CACHE_SIZE)),
+            issuers,
         })
     }
 
@@ -124,7 +129,11 @@ impl QuicSetup {
             None => Arc::new(NoSessionCache),
         };
         let made = Arc::new(QuicPartition {
-            crypto: Arc::new(crypto_config(&self.tls, session_cache)?),
+            crypto: Arc::new(crypto_config(
+                &self.tls,
+                session_cache,
+                self.issuers.as_ref(),
+            )?),
             tickets,
             token_store: Arc::new(TokenMemoryCache::default()),
         });
@@ -172,6 +181,7 @@ impl QuicSetup {
         ech_config_list: Option<&[u8]>,
         partition: &str,
         scope: &str,
+        proxy: Option<&ProxyConfig>,
     ) -> Result<ClientConfig, Error> {
         let state = self.partition(partition)?;
         let rtt = crate::util::lock_recover(&self.server_rtts)
@@ -200,8 +210,12 @@ impl QuicSetup {
         let tls = self.tls.clone();
         let stack = self.config.stack;
         let ech_config_list = ech_config_list.map(<[u8]>::to_vec);
+        let route = crate::client::aia::Route {
+            proxy: proxy.cloned(),
+        };
         let per_connection =
             PerConnectionConfig::new(state.crypto.clone(), move |ssl, host, params| {
+                ssl.set_ex_data(crate::client::aia::route_index(), route.clone());
                 crate::tls::connector::configure_quic_ssl(
                     ssl,
                     &tls,
@@ -236,14 +250,9 @@ impl QuicSetup {
         let mut rtts = crate::util::lock_recover(&self.server_rtts);
         let key = (scoped(scope, host), port);
         match rtt {
-            Some(rtt) => {
-                if rtts.len() >= SESSION_CACHE_SIZE && !rtts.contains_key(&key) {
-                    rtts.clear();
-                }
-                rtts.insert(key, rtt);
-            }
+            Some(rtt) => rtts.put(key, rtt),
             None => {
-                rtts.remove(&key);
+                rtts.pop(&key);
             }
         }
     }
@@ -297,11 +306,7 @@ impl QuicSetup {
         settings: h3fp::PeerSettings,
     ) {
         let mut remembered = crate::util::lock_recover(&self.peer_settings);
-        let host = scoped(scope, host);
-        if remembered.len() >= SESSION_CACHE_SIZE && !remembered.contains_key(&host) {
-            remembered.clear();
-        }
-        remembered.insert(host, settings);
+        remembered.put(scoped(scope, host), settings);
     }
 }
 
@@ -316,9 +321,11 @@ fn scoped(scope: &str, host: &str) -> String {
 fn crypto_config(
     tls: &TlsConfig,
     session_cache: Arc<dyn SessionCache>,
+    issuers: Option<&MissingIssuers>,
 ) -> Result<QuicBtlsConfig, Error> {
     let mut builder = SslContextBuilder::new(SslMethod::tls())?;
     crate::tls::connector::apply_fingerprint(&mut builder, tls)?;
+    crate::tls::connector::set_missing_issuers(&mut builder, tls, issuers);
     let mut crypto = QuicBtlsConfig::from_builder(builder).map_err(|e| {
         let message = format!("QUIC crypto error: {e}");
         Error::Quic(message, crate::error::boxed(e))
@@ -359,6 +366,9 @@ fn client_fingerprint(config: &QuicConfig) -> h3fp::ClientFingerprint {
         .flatten()
         .chain(extra.iter().copied())
         .collect();
+    if config.stack == QuicStack::Neqo && config.priority_update {
+        fingerprint.priority_update = Some(h3fp::PriorityUpdate::Neqo);
+    }
     fingerprint
 }
 
@@ -535,7 +545,10 @@ fn encode_varint(value: u64) -> Vec<u8> {
 
 fn fingerprint(stack: QuicStack, size: u16) -> FingerprintConfig {
     let mut fingerprint = FingerprintConfig::default();
-    fingerprint.early_key_update(false).coalesce_packets(true);
+    fingerprint
+        .early_key_update(false)
+        .coalesce_packets(true)
+        .upstream_ack_bundling(false);
     match stack {
         QuicStack::Chromium => fingerprint
             .packet_numbering(quinn::PacketNumbering::Shared { first: 1 })
@@ -562,6 +575,7 @@ fn fingerprint(stack: QuicStack, size: u16) -> FingerprintConfig {
             .ack_decimation(None)
             .ack_policy(quinn::AckPolicy::Standard)
             .ack_each_datagram(true)
+            .ack_after_rtt(true)
             .early_connection_ids(true)
             .packet_padding(quinn::PacketPadding::Standard)
             .trailing_ping(true)
@@ -587,9 +601,7 @@ fn fingerprint(stack: QuicStack, size: u16) -> FingerprintConfig {
     fingerprint
 }
 
-fn neqo_first_initial(rng: &mut dyn RngCore) -> u64 {
-    let mut r = [0u8; 2];
-    rng.fill_bytes(&mut r);
+fn neqo_first_initial(r: [u8; 8]) -> u64 {
     1 + u64::from(r[0] & 0x1f) + (u64::from(r[1].saturating_sub(224)) << 5)
 }
 
@@ -601,14 +613,14 @@ struct QuicPartition {
 
 struct TicketCache {
     sessions: SimpleCache,
-    newest: Mutex<HashMap<String, u32>>,
+    newest: Mutex<GrowingLru<String, u32>>,
 }
 
 impl Default for TicketCache {
     fn default() -> Self {
         Self {
             sessions: SimpleCache::new(SESSION_CACHE_SIZE),
-            newest: Mutex::default(),
+            newest: Mutex::new(GrowingLru::new(SESSION_CACHE_SIZE)),
         }
     }
 }
@@ -637,10 +649,7 @@ impl SessionCache for TicketCache {
     fn put(&self, key: Bytes, value: Bytes) {
         if let Some((host, version)) = ticket_key(&key) {
             let mut newest = crate::util::lock_recover(&self.newest);
-            if newest.len() >= SESSION_CACHE_SIZE && !newest.contains_key(host) {
-                newest.clear();
-            }
-            newest.insert(host.to_string(), version);
+            newest.put(host.to_string(), version);
         }
         self.sessions.put(key, value);
     }

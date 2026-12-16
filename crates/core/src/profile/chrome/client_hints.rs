@@ -30,6 +30,14 @@ pub struct Device {
 }
 
 impl Device {
+    pub const fn new(memory_mib: u64, pixel_ratio: f32, viewport_px: (u32, u32)) -> Self {
+        Self {
+            memory_mib,
+            pixel_ratio,
+            viewport_px,
+        }
+    }
+
     pub const fn with_viewport(self, viewport_px: (u32, u32)) -> Self {
         Self {
             viewport_px,
@@ -61,23 +69,6 @@ pub const ANDROID_DEVICE: Device = Device {
     pixel_ratio: 2.25,
     viewport_px: (1008, 1915),
 };
-
-pub fn chromium_ua_client_hints(
-    os: Os,
-    chromium_major: u32,
-    brand: &str,
-    brand_full: &str,
-    chromium_full: &str,
-) -> UaClientHints {
-    chromium_ua_client_hints_on(ChromiumUaClientHints {
-        os,
-        chromium_major,
-        brand,
-        brand_full,
-        chromium_full,
-        device: None,
-    })
-}
 
 pub struct ChromiumUaClientHints<'a> {
     pub os: Os,

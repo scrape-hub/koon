@@ -81,16 +81,6 @@ path = "../THIRD-PARTY-NOTICES"
 license = "BSD-3-Clause"
 checksum = "d8a5776ffe3df5536b59d74e7106f008814c699e91539d97bcf40a776dedadea"
 
-[psl]
-accepted = ["MPL-2.0"]
-
-[psl.clarify]
-license = "(MIT OR Apache-2.0) AND MPL-2.0"
-[[psl.clarify.files]]
-path = "LICENSE"
-license = "MIT"
-checksum = "f09adf500d35265ee63ef552f8e61487e09ee549da66eaf0ec7924e3ad7cf14b"
-
 [zstd-sys.clarify]
 license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
 [[zstd-sys.clarify.files]]

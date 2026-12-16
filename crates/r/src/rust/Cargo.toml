@@ -18,8 +18,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"
 serde_json = "1"
 
 [patch.crates-io]
-quinn = { git = "https://github.com/scrape-hub/quinn.git", tag = "koon-2.3.0" }
-quinn-proto = { git = "https://github.com/scrape-hub/quinn.git", tag = "koon-2.3.0" }
-quinn-udp = { git = "https://github.com/scrape-hub/quinn.git", tag = "koon-2.3.0" }
-h3 = { git = "https://github.com/scrape-hub/h3.git", tag = "koon-1.0.0" }
-h3-quinn = { git = "https://github.com/scrape-hub/h3.git", tag = "koon-1.0.0" }
+quinn = { git = "https://github.com/scrape-hub/quinn.git", tag = "koon-2.4.0" }
+quinn-proto = { git = "https://github.com/scrape-hub/quinn.git", tag = "koon-2.4.0" }
+quinn-udp = { git = "https://github.com/scrape-hub/quinn.git", tag = "koon-2.4.0" }
+h3 = { git = "https://github.com/scrape-hub/h3.git", tag = "koon-2.4.0" }
+h3-quinn = { git = "https://github.com/scrape-hub/h3.git", tag = "koon-2.4.0" }

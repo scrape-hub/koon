@@ -21,6 +21,18 @@ const MAX_IMPORT_EXPIRES: f64 = 253_402_300_799.0;
 #[derive(Debug, Clone)]
 pub struct CookieJar {
     cookies: Vec<Cookie>,
+    by_domain: DomainIndex,
+    generation: u64,
+}
+
+type DomainIndex = HashMap<
+    String,
+    Vec<u32>,
+    std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>,
+>;
+
+fn domain_candidates(host: &str) -> impl Iterator<Item = &str> {
+    std::iter::once(host).chain(host.match_indices('.').map(|(at, _)| &host[at + 1..]))
 }
 
 /// The `SameSite` cookie attribute (RFC 6265bis).
@@ -274,28 +286,62 @@ impl CookieJar {
     pub const fn new() -> Self {
         Self {
             cookies: Vec::new(),
+            by_domain: HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            generation: 0,
         }
     }
 
+    fn reindex(&mut self) {
+        self.by_domain.clear();
+        for (at, cookie) in self.cookies.iter().enumerate() {
+            self.by_domain
+                .entry(cookie.domain.clone())
+                .or_default()
+                .push(at as u32);
+        }
+    }
+
+    fn of_domain<'a>(&'a self, domain: &str) -> impl Iterator<Item = &'a Cookie> + use<'a> {
+        self.by_domain
+            .get(domain)
+            .into_iter()
+            .flatten()
+            .map(|&at| &self.cookies[at as usize])
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub(crate) fn set(&mut self, mut cookie: Cookie) {
-        let existing = self.cookies.iter().position(|stored| {
-            stored.name == cookie.name
-                && stored.domain == cookie.domain
-                && stored.path == cookie.path
-                && stored.host_only == cookie.host_only
-                && stored.partition_key == cookie.partition_key
+        let existing = self.by_domain.get(&cookie.domain).and_then(|positions| {
+            positions.iter().map(|&at| at as usize).find(|&at| {
+                let stored = &self.cookies[at];
+                stored.name == cookie.name
+                    && stored.path == cookie.path
+                    && stored.host_only == cookie.host_only
+                    && stored.partition_key == cookie.partition_key
+            })
         });
 
         let expired = matches!(cookie.expires, Some(exp) if exp <= SystemTime::now());
 
         if let Some(idx) = existing {
+            self.generation += 1;
             if expired {
                 self.cookies.remove(idx);
+                self.reindex();
             } else {
                 cookie.creation_time = self.cookies[idx].creation_time;
                 self.cookies[idx] = cookie;
             }
         } else if !expired {
+            self.generation += 1;
+            self.by_domain
+                .entry(cookie.domain.clone())
+                .or_default()
+                .push(self.cookies.len() as u32);
             self.cookies.push(cookie);
         }
     }
@@ -332,7 +378,7 @@ impl CookieJar {
 
         let host = url.host().unwrap_or("").to_ascii_lowercase();
         let secure_origin = is_secure_origin(url, &host);
-        let mut stored = false;
+        let mut stored: Vec<String> = Vec::new();
         for (_, value) in set_cookies {
             let Some((mut cookie, partitioned)) =
                 parse_set_cookie(value, &host, url.path(), secure_origin)
@@ -352,20 +398,21 @@ impl CookieJar {
             if from_script && self.replaces_http_only(&cookie) {
                 continue;
             }
+            if !stored.contains(&cookie.domain) {
+                stored.push(cookie.domain.clone());
+            }
             self.set(cookie);
-            stored = true;
         }
 
-        if stored {
-            self.prune();
+        if !stored.is_empty() {
+            self.prune_after_store(&stored);
         }
     }
 
     fn replaces_http_only(&self, cookie: &Cookie) -> bool {
-        self.cookies.iter().any(|stored| {
+        self.of_domain(&cookie.domain).any(|stored| {
             stored.http_only
                 && stored.name == cookie.name
-                && stored.domain == cookie.domain
                 && stored.path == cookie.path
                 && stored.host_only == cookie.host_only
                 && stored.partition_key == cookie.partition_key
@@ -373,18 +420,47 @@ impl CookieJar {
     }
 
     fn shadows_secure_cookie(&self, cookie: &Cookie) -> bool {
-        self.cookies.iter().any(|stored| {
-            stored.secure
-                && stored.name == cookie.name
-                && (domain_matches(&stored.domain, &cookie.domain)
-                    || domain_matches(&cookie.domain, &stored.domain))
-                && path_matches(&cookie.path, &stored.path)
-        })
+        let related = |stored: &Cookie| {
+            stored.secure && stored.name == cookie.name && path_matches(&cookie.path, &stored.path)
+        };
+        let is_ip = is_ip(&cookie.domain);
+        domain_candidates(&cookie.domain)
+            .filter(|domain| domain_matches_for(&cookie.domain, is_ip, domain))
+            .any(|domain| self.of_domain(domain).any(related))
+            || self
+                .by_domain
+                .iter()
+                .filter(|(domain, _)| domain_matches(domain, &cookie.domain))
+                .any(|(domain, _)| self.of_domain(domain).any(related))
     }
 
     pub(crate) fn prune(&mut self) {
         self.remove_expired();
+        self.evict_over_limits();
+    }
 
+    pub(crate) fn replace(&mut self, loaded: CookieJar) {
+        self.cookies = loaded.cookies;
+        self.reindex();
+        self.generation += 1;
+        self.prune();
+    }
+
+    fn prune_after_store(&mut self, domains: &[String]) {
+        self.remove_expired();
+        let over = self.cookies.len() > MAX_COOKIES_TOTAL
+            || (self.cookies.len() > MAX_COOKIES_PER_DOMAIN
+                && domains.iter().any(|domain| {
+                    self.by_domain
+                        .get(domain)
+                        .is_some_and(|stored| stored.len() > MAX_COOKIES_PER_DOMAIN)
+                }));
+        if over {
+            self.evict_over_limits();
+        }
+    }
+
+    fn evict_over_limits(&mut self) {
         if self.cookies.len() <= MAX_COOKIES_PER_DOMAIN {
             return;
         }
@@ -406,12 +482,12 @@ impl CookieJar {
         let mut evict = vec![false; self.cookies.len()];
         let mut remaining = self.cookies.len();
         for &i in &oldest_first {
-            if let Some(count) = excess.get_mut(self.cookies[i].domain.as_str()) {
-                if *count > 0 {
-                    *count -= 1;
-                    evict[i] = true;
-                    remaining -= 1;
-                }
+            if let Some(count) = excess.get_mut(self.cookies[i].domain.as_str())
+                && *count > 0
+            {
+                *count -= 1;
+                evict[i] = true;
+                remaining -= 1;
             }
         }
         for &i in &oldest_first {
@@ -426,6 +502,8 @@ impl CookieJar {
 
         let mut evict = evict.into_iter();
         self.cookies.retain(|_| !evict.next().unwrap_or(false));
+        self.reindex();
+        self.generation += 1;
     }
 
     /// Build a Cookie header value for the given URL, as for a top-level same-site request.
@@ -438,22 +516,20 @@ impl CookieJar {
         self.matching_cookies(url, context, true)
     }
 
-    fn matching_cookies(
-        &self,
-        url: &Uri,
-        context: &CookieContext,
-        http_only: bool,
-    ) -> Option<String> {
-        let host = url.host()?.to_ascii_lowercase();
+    fn matching(&self, url: &Uri, context: &CookieContext, http_only: bool) -> Vec<&Cookie> {
+        let Some(host) = url.host().map(str::to_ascii_lowercase) else {
+            return Vec::new();
+        };
         let path = url.path();
         let secure = is_secure_origin(url, &host);
         let host_is_ip = is_ip(&host);
         let now = SystemTime::now();
 
-        let mut matching: Vec<&Cookie> = self
-            .cookies
-            .iter()
-            .filter(|c| {
+        let mut matching: Vec<(u32, &Cookie)> = domain_candidates(&host)
+            .filter_map(|domain| self.by_domain.get(domain))
+            .flatten()
+            .map(|&at| (at, &self.cookies[at as usize]))
+            .filter(|(_, c)| {
                 c.expires.is_none_or(|exp| exp > now)
                     && (secure || !c.secure)
                     && if c.host_only {
@@ -466,17 +542,26 @@ impl CookieJar {
                     && (http_only || !c.http_only)
             })
             .collect();
-        if matching.is_empty() {
-            return None;
-        }
-
-        matching.sort_by(|a, b| {
+        matching.sort_unstable_by(|(a_at, a), (b_at, b)| {
             b.path
                 .len()
                 .cmp(&a.path.len())
                 .then(a.creation_time.cmp(&b.creation_time))
+                .then(a_at.cmp(b_at))
         });
+        matching.into_iter().map(|(_, cookie)| cookie).collect()
+    }
 
+    fn matching_cookies(
+        &self,
+        url: &Uri,
+        context: &CookieContext,
+        http_only: bool,
+    ) -> Option<String> {
+        let matching = self.matching(url, context, http_only);
+        if matching.is_empty() {
+            return None;
+        }
         let mut header = String::new();
         for cookie in matching {
             if !header.is_empty() {
@@ -494,6 +579,8 @@ impl CookieJar {
     /// Remove all stored cookies.
     pub fn clear(&mut self) {
         self.cookies.clear();
+        self.by_domain.clear();
+        self.generation += 1;
     }
 
     /// Get a reference to all stored cookies.
@@ -504,7 +591,12 @@ impl CookieJar {
 
     pub(crate) fn remove_expired(&mut self) {
         let now = SystemTime::now();
+        let before = self.cookies.len();
         self.cookies.retain(|cookie| !cookie.is_expired(now));
+        if self.cookies.len() != before {
+            self.reindex();
+            self.generation += 1;
+        }
     }
 
     pub(crate) fn live_cookies(&mut self) -> &[Cookie] {
@@ -544,7 +636,12 @@ impl CookieJar {
     pub fn from_cookies(mut cookies: Vec<Cookie>) -> Self {
         let now = SystemTime::now();
         cookies.retain_mut(|cookie| !cookie.is_expired(now) && validate_imported(cookie).is_ok());
-        Self { cookies }
+        let mut jar = Self {
+            cookies,
+            ..Self::new()
+        };
+        jar.reindex();
+        jar
     }
 }
 
@@ -1161,8 +1258,7 @@ const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 }
 
 pub(crate) fn is_public_suffix(domain: &str) -> bool {
-    psl::suffix(domain.as_bytes())
-        .is_some_and(|suffix| suffix.as_bytes().eq_ignore_ascii_case(domain.as_bytes()))
+    crate::psl::suffix(domain).is_some_and(|suffix| suffix.eq_ignore_ascii_case(domain))
 }
 
 fn domain_matches(host: &str, domain: &str) -> bool {

@@ -644,7 +644,11 @@ fn json_envelope(
 /// What `-o`/stdout gets: with `--json` the envelope, on a terminal the
 /// decoded text, else the body's bytes as they arrive; with `-i`/`-I` the
 /// response head first.
-async fn write_response(cli: &Cli, response: &mut StreamingResponse) -> Result<(), CliError> {
+async fn write_response(
+    cli: &Cli,
+    response: &mut StreamingResponse,
+    max_response_body: u64,
+) -> Result<(), CliError> {
     let output = cli.output.as_deref();
     let head = (cli.include || cli.head).then(|| response_head(response));
     if cli.json_output || (output.is_none() && std::io::stdout().is_terminal()) {
@@ -666,7 +670,6 @@ async fn write_response(cli: &Cli, response: &mut StreamingResponse) -> Result<(
         sink.write(&bytes)?;
         return sink.finish(cli.verbose);
     }
-    let max_response_body = cli.options.options()?.max_response_body();
     let mut received: u64 = 0;
     let mut first_part = Vec::new();
     let mut sink = Sink::open(output)?;
@@ -711,6 +714,7 @@ async fn run_request(cli: Cli) -> Result<(), CliError> {
 
     let options = cli.options.options()?;
     let timeout = options.timeout().unwrap_or_default();
+    let max_response_body = options.max_response_body();
     let client = options
         .client_builder()
         .and_then(|builder| builder.build())
@@ -784,7 +788,7 @@ async fn run_request(cli: Cli) -> Result<(), CliError> {
                 exit_code: HTTP_ERROR_EXIT,
             })
         } else {
-            write_response(&cli, &mut response).await
+            write_response(&cli, &mut response, max_response_body).await
         }
     };
     let written = if timeout.is_zero() {

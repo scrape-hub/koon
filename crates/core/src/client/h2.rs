@@ -5,8 +5,8 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
-use futures_util::StreamExt;
+use bytes::{Bytes, BytesMut};
+use futures_util::{FutureExt, StreamExt};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Uri, Version};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::task::AbortHandle;
@@ -14,8 +14,8 @@ use tokio_btls::SslStream;
 
 use crate::error::Error;
 use crate::http2::config::{
-    ConnectionPing, HeaderCompression, HeadersPriority, Http2Config, PseudoHeader, SettingId,
-    WindowUpdateRule,
+    ConnectionPing, DataFraming, HeaderCompression, HeadersPriority, Http2Config, PseudoHeader,
+    SettingId, WindowUpdateRule,
 };
 
 use super::body::{
@@ -89,8 +89,17 @@ pub(super) fn h2_builder(h2_config: &Http2Config) -> http2::client::Builder {
     }
 
     if let Some(dep) = &h2_config.headers_stream_dependency {
-        h2_builder.headers_stream_dependency(http2::frame::StreamDependency::new(
-            http2::frame::StreamId::from(dep.stream_id),
+        let dependency = if h2_config.headers_priority == Some(HeadersPriority::Chromium) {
+            http2::ext::HeadersDependency::Chain {
+                urgency: chromium_urgency(u16::from(dep.weight) + 1),
+            }
+        } else if dep.stream_id == 0 {
+            http2::ext::HeadersDependency::Root
+        } else {
+            http2::ext::HeadersDependency::Declared(http2::StreamId::from(dep.stream_id))
+        };
+        h2_builder.headers_priority(http2::ext::HeadersPriority::new(
+            dependency,
             dep.weight,
             dep.exclusive,
         ));
@@ -122,9 +131,6 @@ pub(super) fn h2_builder(h2_config: &Http2Config) -> http2::client::Builder {
     if let Some(id) = h2_config.initial_stream_id.filter(|id| id % 2 == 1) {
         h2_builder.initial_stream_id(id);
     }
-    if h2_config.headers_priority == Some(HeadersPriority::Chromium) {
-        h2_builder.stream_dependency_chain(true);
-    }
     if let Some(size) = h2_config.initial_stream_window_size {
         h2_builder.initial_stream_window_size(size.min(MAX_WINDOW_SIZE));
     }
@@ -142,10 +148,18 @@ pub(super) fn h2_builder(h2_config: &Http2Config) -> http2::client::Builder {
         });
     }
     h2_builder.write_frames_individually(h2_config.write_frames_individually);
-    h2_builder.write_preface_alone(h2_config.write_preface_alone);
+    h2_builder
+        .write_preface_alone(h2_config.write_preface_alone || !h2_config.write_frames_individually);
     h2_builder.write_data_with_headers(h2_config.write_data_with_headers);
+    h2_builder.data_framing(match h2_config.data_framing {
+        DataFraming::Blocks { read, frame } => http2::client::DataFraming::Blocks { read, frame },
+        DataFraming::Necko { chunk } => http2::client::DataFraming::Necko { chunk },
+        DataFraming::Okio { segment } => http2::client::DataFraming::Okio { segment },
+        _ => http2::client::DataFraming::Standard,
+    });
+    h2_builder.write_data_by_read(h2_config.write_data_by_read);
     if let Some(size) = h2_config.max_header_frame_size {
-        h2_builder.max_header_frame_size(size);
+        h2_builder.max_send_header_frame_size(size);
     }
     h2_builder.go_away_on_close(h2_config.goaway_on_close);
 
@@ -172,7 +186,7 @@ fn h2_connection_failed(e: &http2::Error) -> bool {
 fn request_priority(
     scheme: HeadersPriority,
     headers: &[(String, String)],
-) -> Option<http2::frame::StreamDependency> {
+) -> Option<http2::ext::HeadersPriority> {
     let safari = |(document, style, image): (u16, u16, u16)| {
         let weight = match header_value(headers, "sec-fetch-dest")? {
             "document" => document,
@@ -182,6 +196,7 @@ fn request_priority(
         };
         Some((weight, false))
     };
+    let mut dependency = http2::ext::HeadersDependency::Root;
     let (weight, exclusive): (u16, bool) = match scheme {
         HeadersPriority::SafariSonoma => safari((255, 24, 8))?,
         HeadersPriority::SafariSequoia => safari((256, 64, 4))?,
@@ -198,11 +213,14 @@ fn request_priority(
             let urgency = header_value(headers, "priority")
                 .and_then(priority_urgency)
                 .unwrap_or(DEFAULT_URGENCY);
+            dependency = http2::ext::HeadersDependency::Chain {
+                urgency: urgency.min(7),
+            };
             (chromium_weight(urgency), true)
         }
     };
-    Some(http2::frame::StreamDependency::new(
-        http2::frame::StreamId::zero(),
+    Some(http2::ext::HeadersPriority::new(
+        dependency,
         (weight - 1) as u8,
         exclusive,
     ))
@@ -223,6 +241,10 @@ fn priority_urgency(value: &str) -> Option<u8> {
 fn chromium_weight(urgency: u8) -> u16 {
     const STEPS: f32 = 255.9 / 7.0;
     (STEPS * (7.0 - f32::from(urgency.min(7)))) as u16 + 1
+}
+
+fn chromium_urgency(weight: u16) -> u8 {
+    (0..=7).find(|&u| chromium_weight(u) == weight).unwrap_or(0)
 }
 
 pub(super) type WebSocketStream = (
@@ -302,7 +324,7 @@ async fn idle_pings(
             tokio::time::sleep(idle - since).await;
             continue;
         }
-        let ping = ping_pong.ping(http2::Ping::with_payload([0; 8]));
+        let ping = ping_pong.ping(http2::Ping::new([0; 8]));
         match tokio::time::timeout(timeout, ping).await {
             Ok(Ok(_)) => {}
             _ => return,
@@ -472,6 +494,22 @@ impl super::Client {
             estimate_headers_size(&request_headers) + body.content_length().unwrap_or(0);
 
         let no_body = body.length() == Length::None;
+        let body_failed = |error| MuxFailure {
+            error: ExchangeError::Sent(error),
+            connection_failed: false,
+        };
+        let joins_headers = self.profile.http2.write_data_with_headers;
+        let mut pipe = None;
+        if body.bytes().is_none() && !no_body {
+            let stream = body
+                .take_stream()
+                .ok_or_else(|| body_failed(already_sent()))?;
+            let mut stream = BodyPipe::new(stream, body.content_length());
+            if joins_headers {
+                stream.wait().await.map_err(body_failed)?;
+            }
+            pipe = Some(stream);
+        }
         let (response, mut send_stream) = sender
             .send_request(request, no_body)
             .map_err(|e| failed(e, false))?;
@@ -480,13 +518,21 @@ impl super::Client {
             send_stream
                 .send_data(bytes.clone(), true)
                 .map_err(|e| failed(e, true))?;
-        } else if !no_body {
-            let stream = body.take_stream().ok_or_else(|| MuxFailure {
-                error: ExchangeError::Sent(already_sent()),
-                connection_failed: false,
-            })?;
-            let length = body.content_length();
-            upload = Some(Upload::spawn(pipe_h2(send_stream, stream, length)));
+        } else if let Some(mut pipe) = pipe {
+            let mut finished = false;
+            if joins_headers {
+                let first = pipe
+                    .read(send_stream.next_read_len())
+                    .map_err(body_failed)?;
+                if !first.is_empty() {
+                    finished = pipe.send(&mut send_stream, first).map_err(body_failed)?;
+                }
+            }
+            if finished {
+                pipe.finish(&mut send_stream, true).map_err(body_failed)?;
+            } else {
+                upload = Some(Upload::spawn(pipe_h2(send_stream, pipe)));
+            }
         }
 
         let mut response = response;
@@ -557,19 +603,18 @@ impl super::Client {
             idle_ms,
             timeout_ms,
         }) = shared.ping
+            && let Some((sent, payload)) = shared.preface_ping(Duration::from_millis(idle_ms))
         {
-            if let Some((sent, payload)) = shared.preface_ping(Duration::from_millis(idle_ms)) {
-                request
-                    .extensions_mut()
-                    .insert(http2::frame::Ping::new(payload));
-                let shared = shared.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(timeout_ms)).await;
-                    if !shared.read_since(sent) {
-                        shared.abort();
-                    }
-                });
-            }
+            request
+                .extensions_mut()
+                .insert(http2::frame::Ping::new(payload));
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(timeout_ms)).await;
+                if !shared.read_since(sent) {
+                    shared.abort();
+                }
+            });
         }
     }
 
@@ -632,32 +677,103 @@ impl H2Conn {
     }
 }
 
-async fn pipe_h2(
-    mut send: http2::SendStream<Bytes>,
-    mut body: ByteStream,
+const UNFRAMED_READ: usize = 1 << 18;
+
+struct BodyPipe {
+    body: ByteStream,
+    check: LengthCheck,
     length: Option<u64>,
-) -> Result<(), Error> {
-    let result = async {
-        let mut check = LengthCheck::new(length);
-        while let Some(chunk) = body.next().await {
-            let mut chunk = chunk.map_err(stream_error)?;
-            check.chunk(chunk.len())?;
-            while !chunk.is_empty() {
-                send.reserve_capacity(chunk.len());
-                let mut granted = send.capacity();
-                while granted == 0 {
-                    granted = match std::future::poll_fn(|cx| send.poll_capacity(cx)).await {
-                        Some(Ok(n)) => n,
-                        Some(Err(e)) => return Err(Error::Http2(e)),
-                        None => return Err(stream_closed()),
-                    };
-                }
-                let part = chunk.split_to(granted.min(chunk.len()));
-                send.send_data(part, false).map_err(Error::Http2)?;
+    held: Bytes,
+    ended: bool,
+    sent: u64,
+}
+
+impl BodyPipe {
+    fn new(body: ByteStream, length: Option<u64>) -> Self {
+        Self {
+            body,
+            check: LengthCheck::new(length),
+            length,
+            held: Bytes::new(),
+            ended: false,
+            sent: 0,
+        }
+    }
+
+    fn checked(&mut self, chunk: Option<Result<Bytes, io::Error>>) -> Result<Option<Bytes>, Error> {
+        let Some(chunk) = chunk else {
+            self.ended = true;
+            return Ok(None);
+        };
+        let chunk = chunk.map_err(stream_error)?;
+        self.check.chunk(chunk.len())?;
+        Ok(Some(chunk))
+    }
+
+    async fn wait(&mut self) -> Result<bool, Error> {
+        while self.held.is_empty() && !self.ended {
+            let chunk = self.body.next().await;
+            if let Some(chunk) = self.checked(chunk)? {
+                self.held = chunk;
             }
         }
-        check.end()?;
-        send.send_data(Bytes::new(), true).map_err(Error::Http2)
+        Ok(!self.held.is_empty())
+    }
+
+    fn read(&mut self, read: Option<usize>) -> Result<Bytes, Error> {
+        let read = read.unwrap_or(UNFRAMED_READ);
+        if self.held.len() < read && !self.ended {
+            let mut gathered = BytesMut::from(&self.held[..]);
+            while gathered.len() < read && !self.ended {
+                let Some(chunk) = self.body.next().now_or_never() else {
+                    break;
+                };
+                if let Some(chunk) = self.checked(chunk)? {
+                    gathered.extend_from_slice(&chunk);
+                }
+            }
+            self.held = gathered.freeze();
+        }
+        Ok(self.held.split_to(read.min(self.held.len())))
+    }
+
+    fn send(&mut self, send: &mut http2::SendStream<Bytes>, data: Bytes) -> Result<bool, Error> {
+        self.sent += data.len() as u64;
+        let finished = self.length == Some(self.sent);
+        send.send_data(data, finished).map_err(Error::Http2)?;
+        Ok(finished)
+    }
+
+    fn finish(&mut self, send: &mut http2::SendStream<Bytes>, finished: bool) -> Result<(), Error> {
+        if !finished {
+            self.check.end()?;
+            return send.send_data(Bytes::new(), true).map_err(Error::Http2);
+        }
+        if !self.ended
+            && let Some(chunk) = self.body.next().now_or_never()
+        {
+            self.checked(chunk)?;
+        }
+        Ok(())
+    }
+}
+
+async fn pipe_h2(mut send: http2::SendStream<Bytes>, mut pipe: BodyPipe) -> Result<(), Error> {
+    let result = async {
+        let mut finished = false;
+        while !finished && pipe.wait().await? {
+            let part = pipe.read(send.next_read_len())?;
+            send.reserve_capacity(part.len());
+            while send.capacity() == 0 {
+                match std::future::poll_fn(|cx| send.poll_capacity(cx)).await {
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => return Err(Error::Http2(e)),
+                    None => return Err(stream_closed()),
+                }
+            }
+            finished = pipe.send(&mut send, part)?;
+        }
+        pipe.finish(&mut send, finished)
     }
     .await;
     if matches!(result, Err(Error::Body(..))) {

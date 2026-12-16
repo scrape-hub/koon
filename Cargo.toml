@@ -13,9 +13,9 @@ exclude = [
 default-members = ["crates/core"]
 
 [workspace.package]
-version = "2.3.0"
+version = "2.4.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.95"
 license = "MIT"
 
 [workspace.lints.clippy]
@@ -26,12 +26,16 @@ strip = true
 lto = true
 codegen-units = 1
 
+[profile.release-cli]
+inherits = "release"
+panic = "abort"
+
 [profile.dev.package.btls-sys]
 opt-level = 3
 
 [patch.crates-io]
-quinn = { git = "https://github.com/scrape-hub/quinn.git", tag = "koon-2.3.0" }
-quinn-proto = { git = "https://github.com/scrape-hub/quinn.git", tag = "koon-2.3.0" }
-quinn-udp = { git = "https://github.com/scrape-hub/quinn.git", tag = "koon-2.3.0" }
-h3 = { git = "https://github.com/scrape-hub/h3.git", tag = "koon-1.0.0" }
-h3-quinn = { git = "https://github.com/scrape-hub/h3.git", tag = "koon-1.0.0" }
+quinn = { git = "https://github.com/scrape-hub/quinn.git", tag = "koon-2.4.0" }
+quinn-proto = { git = "https://github.com/scrape-hub/quinn.git", tag = "koon-2.4.0" }
+quinn-udp = { git = "https://github.com/scrape-hub/quinn.git", tag = "koon-2.4.0" }
+h3 = { git = "https://github.com/scrape-hub/h3.git", tag = "koon-2.4.0" }
+h3-quinn = { git = "https://github.com/scrape-hub/h3.git", tag = "koon-2.4.0" }

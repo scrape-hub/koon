@@ -38,7 +38,7 @@ from requests.utils import (
 )
 
 from koon import KoonError, KoonSync, _Mode
-from koon._adapter import browser_multipart, caller_headers, response_headers, unescape_urllib3
+from koon._adapter import browser_multipart, caller_headers, unescape_urllib3
 from koon._adapter import client_options as _client_options
 
 __all__ = ["KoonAdapter", "Session"]
@@ -100,13 +100,6 @@ def _error(err: KoonError, request):
     return cls and cls(err, request=request)
 
 
-def _wire_value(value: str) -> str:
-    """A header value as http.client (and so urllib3) gives it: the bytes
-    as Latin-1. koon decodes them as UTF-8; requests re-decodes a Location
-    from Latin-1 to UTF-8 itself."""
-    return value.encode("utf-8").decode("latin-1")
-
-
 class _OriginalResponse:
     """What requests reads Set-Cookie headers from (``raw._original_response.msg``)."""
 
@@ -118,7 +111,7 @@ class _KoonRaw(io.RawIOBase):
     """``response.raw``: the body read from koon as it arrives, already
     decoded. ``stream()`` is what requests' ``iter_content()`` reads."""
 
-    def __init__(self, resp, request, headers: list[tuple[str, str]]) -> None:
+    def __init__(self, resp, request, headers: list[tuple[str, str]], joined: dict[str, str]) -> None:
         super().__init__()
         self._resp = resp
         self._request = request
@@ -126,7 +119,7 @@ class _KoonRaw(io.RawIOBase):
         self._done = False
         self.status = resp.status
         self.reason = http.client.responses.get(resp.status, "")
-        self.headers = CaseInsensitiveDict(_joined(headers))
+        self.headers = CaseInsensitiveDict(joined)
         msg = http.client.HTTPMessage()
         for name, value in headers:
             msg[name] = value
@@ -281,11 +274,15 @@ class KoonAdapter(BaseAdapter):
 
     def _build_response(self, request, url: str, resp) -> requests.Response:
         decoded = resp._decode_content()
-        headers = [(name, _wire_value(value)) for name, value in response_headers(resp.headers, decoded)]
-        raw = _KoonRaw(resp, request, headers)
+        headers = [
+            (name.decode("latin-1"), value.decode("latin-1"))
+            for name, value in resp._wire_headers(decoded)
+        ]
+        joined = _joined(headers)
+        raw = _KoonRaw(resp, request, headers, joined)
         response = requests.Response()
         response.status_code = resp.status
-        response.headers = CaseInsensitiveDict(_joined(headers))
+        response.headers = CaseInsensitiveDict(joined)
         response.encoding = get_encoding_from_headers(response.headers)
         response.raw = raw
         response.reason = raw.reason

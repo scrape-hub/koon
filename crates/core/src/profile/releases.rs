@@ -26,11 +26,23 @@ pub(crate) const CHROME_FULL_VERSIONS: &[(u32, [&str; 4])] = &[
     (155, ["155.0.8059.86", "155.0.8059.86", "155.0.8059.84", "155.0.8059.88"]),
     (156, ["156.0.8078.82", "156.0.8078.82", "156.0.8078.79", "156.0.8078.81"]),
     (157, ["157.0.8103.81", "157.0.8103.81", "157.0.8103.78", "157.0.8103.80"]),
-    (158, ["158.0.8127.90", "158.0.8127.90", "158.0.8127.88", "158.0.8127.93"]),
-    (159, ["159.0.8154.34", "159.0.8154.34", "159.0.8154.33", "159.0.8154.33"]),
+    (158, ["158.0.8127.110", "158.0.8127.110", "158.0.8127.107", "158.0.8127.125"]),
+    (159, ["159.0.8154.59", "159.0.8154.59", "159.0.8154.58", "159.0.8154.80"]),
 ];
 
-pub(crate) const CHROME_DEFAULT_MAJOR: u32 = 158;
+pub(crate) const CHROME_DEFAULT_MAJOR: u32 = 159;
+
+pub(crate) const CHROME_SINCE_JXL: u32 = 155;
+pub(crate) const CHROME_SINCE_MACOS_TRUST_ANCHOR_ORDER: u32 = 152;
+pub(crate) const CHROME_SINCE_MACOS_TRUST_ANCHOR_ORDER_ENDED: u32 = 153;
+pub(crate) const CHROME_SINCE_MLDSA: u32 = 150;
+pub(crate) const CHROME_SINCE_NEW_ALPS: u32 = 135;
+pub(crate) const CHROME_SINCE_PQC_BANDWIDTH: u32 = 151;
+pub(crate) const CHROME_SINCE_SIGALGS_GREASE: u32 = 152;
+pub(crate) const CHROME_SINCE_SORTED_TRUST_ANCHORS: u32 = 154;
+pub(crate) const CHROME_SINCE_TRUST_ANCHORS: u32 = 152;
+pub(crate) const CHROME_SINCE_WEBSOCKET_END_STREAM_REPLY: u32 = 154;
+pub(crate) const CHROME_SINCE_WEBSOCKET_END_STREAM_WITH_CLOSE: u32 = 155;
 
 pub(crate) const EDGE_FULL_VERSIONS: &[(u32, &str, &str)] = &[
     (131, "131.0.2903.147", "131.0.6778.266"),
@@ -61,6 +73,7 @@ pub(crate) const EDGE_FULL_VERSIONS: &[(u32, &str, &str)] = &[
     (156, "156.0.4314.58", "156.0.8078.80"),
     (157, "157.0.4341.42", "157.0.8103.39"),
     (158, "158.0.4370.45", "158.0.8127.89"),
+    (159, "159.0.4402.55", "159.0.8154.59"),
 ];
 
 pub(crate) const OPERA_CHROMIUM: &[(u32, u32, &str, &str)] = &[
@@ -82,11 +95,18 @@ pub(crate) const OPERA_CHROMIUM: &[(u32, u32, &str, &str)] = &[
     (139, 155, "139.0.6053.38", "155.0.8059.85"),
     (140, 157, "140.0.6074.36", "157.0.8103.79"),
     (141, 158, "141.0.6089.33", "158.0.8127.37"),
+    (142, 159, "142.0.6098.32", "159.0.8154.59"),
 ];
+
+pub(crate) const OPERA_SINCE_TRUST_ANCHORS: u32 = 136;
 
 pub(crate) const OPERA_MOBILE_CHROMIUM: &[(u32, u32, u32, &str, &str, &str)] = &[
     (102, 152, 137, "102.1.5206.90382", "137.0.6010.1", "152.0.7977.82"),
+    (104, 156, 140, "104.4.5262.91890", "140.0.6066.0", "156.0.8078.149"),
 ];
+
+pub(crate) const OPERA_MOBILE_SINCE_BRANDS_CHROMIUM_FIRST: u32 = 104;
+pub(crate) const OPERA_MOBILE_SINCE_CHROME_HTTP2: u32 = 104;
 
 pub(crate) const BRAVE_CHROMIUM: &[(u32, &str, &str)] = &[
     (153, "1.95.104", "153.0.8010.53"),
@@ -94,13 +114,35 @@ pub(crate) const BRAVE_CHROMIUM: &[(u32, &str, &str)] = &[
     (155, "1.97.60", "155.0.8059.85"),
     (156, "1.98.64", "156.0.8078.80"),
     (157, "1.99.58", "157.0.8103.79"),
-    (158, "1.100.61", "158.0.8127.92"),
+    (158, "1.100.62", "158.0.8127.108"),
+    (159, "1.101.63", "159.0.8154.59"),
 ];
 
 pub(crate) const SAMSUNG_CHROMIUM: &[(u32, u32, &str, &str)] = &[
     (29, 136, "29.0.5.3", "136.0.7103.127"),
     (30, 143, "30.0.2.30", "143.0.7499.194"),
+    (31, 148, "31.0.0.81", "148.0.0.47"),
 ];
 
-pub(crate) const FIREFOX_VERSIONS: (u32, u32) = (135, 161);
+pub(crate) const SAMSUNG_SINCE_DEVICE_LANGUAGE: u32 = 31;
+pub(crate) const SAMSUNG_SINCE_RENAMED_BRAND: u32 = 31;
+pub(crate) const SAMSUNG_SINCE_ZSTD: u32 = 31;
+
+pub(crate) const FIREFOX_VERSIONS: (u32, u32) = (135, 162);
+
+pub(crate) const FIREFOX_SINCE_ANDROID_SCT: u32 = 155;
+pub(crate) const FIREFOX_SINCE_ECH_PADDING_FIX: u32 = 155;
+pub(crate) const FIREFOX_SINCE_IMAGE_JXL: u32 = 158;
+pub(crate) const FIREFOX_SINCE_NATIVE_HTTPS_QUERY_ON_MACOS: u32 = 151;
+pub(crate) const FIREFOX_SINCE_NO_ECDSA_AES128_CBC: u32 = 151;
+pub(crate) const FIREFOX_SINCE_NO_ECDSA_AES256_CBC: u32 = 154;
+pub(crate) const FIREFOX_SINCE_NO_FFDHE: u32 = 156;
+pub(crate) const FIREFOX_SINCE_PRIORITY_UPDATE: u32 = 162;
+pub(crate) const FIREFOX_SINCE_QUIC_MLDSA: u32 = 156;
+pub(crate) const FIREFOX_SINCE_QUIC_MLDSA_DROPPED: u32 = 157;
+pub(crate) const FIREFOX_SINCE_QUIC_V2: u32 = 155;
+pub(crate) const FIREFOX_SINCE_RESET_STREAM_AT: u32 = 155;
+pub(crate) const FIREFOX_SINCE_STORAGE_ACCESS: u32 = 147;
+pub(crate) const FIREFOX_SINCE_WEIGHTED_ACCEPT_LANGUAGE: u32 = 147;
+
 pub(crate) const OKHTTP_VERSIONS: (u32, u32) = (4, 5);

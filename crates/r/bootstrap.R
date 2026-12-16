@@ -10,16 +10,21 @@ if (file.exists(file.path(core, "Cargo.toml")) && file.exists(workspace)) {
     }
   }
 
-  from <- list.files(file.path(core, "src"), recursive = TRUE, all.files = TRUE)
-  to <- list.files(file.path(dest, "src"), recursive = TRUE, all.files = TRUE)
-  unlink(file.path(dest, "src", setdiff(to, from)))
-  for (f in from) {
-    src <- file.path(core, "src", f)
-    dst <- file.path(dest, "src", f)
+  copy_if_changed <- function(src, dst) {
     if (!file.exists(dst) || unname(tools::md5sum(src)) != unname(tools::md5sum(dst))) {
       dir.create(dirname(dst), recursive = TRUE, showWarnings = FALSE)
       file.copy(src, dst, overwrite = TRUE, copy.date = TRUE)
     }
+  }
+
+  from <- list.files(file.path(core, "src"), recursive = TRUE, all.files = TRUE)
+  to <- list.files(file.path(dest, "src"), recursive = TRUE, all.files = TRUE)
+  unlink(file.path(dest, "src", setdiff(to, from)))
+  for (f in from) {
+    copy_if_changed(file.path(core, "src", f), file.path(dest, "src", f))
+  }
+  for (f in c("public_suffixes.txt", "public_suffix_rules.txt")) {
+    copy_if_changed(file.path(core, "data", f), file.path(dest, "data", f))
   }
 
   ws <- readLines(workspace, warn = FALSE)

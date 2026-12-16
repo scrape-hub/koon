@@ -1,90 +1,24 @@
-use crate::profile::Os;
+use crate::profile::releases::CHROME_SINCE_JXL;
 
-const CHROMIUM_JXL_VERSION: u32 = 155;
-
-pub(super) fn chromium_navigation_accept(chromium_major: u32) -> String {
-    let jxl = if chromium_major >= CHROMIUM_JXL_VERSION {
+pub(super) fn chromium_navigation_accept(
+    chromium_major: u32,
+    jxl: bool,
+    signed_exchange: bool,
+) -> String {
+    let jxl = if jxl && chromium_major >= CHROME_SINCE_JXL {
         "image/jxl,"
     } else {
         ""
     };
-    format!(
-        "text/html,application/xhtml+xml,application/xml;q=0.9,{jxl}image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
-    )
-}
-
-pub struct ChromiumHeaders<'a> {
-    pub os: Os,
-    pub chromium_major: u32,
-    pub brand: &'a str,
-    pub brand_major: u32,
-    pub ua_product: &'a str,
-}
-
-pub fn chromium_headers(params: ChromiumHeaders<'_>) -> Vec<(String, String)> {
-    let ChromiumHeaders {
-        os,
-        chromium_major,
-        brand,
-        brand_major,
-        ua_product,
-    } = params;
-    let (platform, ua_os) = match os {
-        Os::Windows => ("\"Windows\"", "Windows NT 10.0; Win64; x64"),
-        Os::MacOS => ("\"macOS\"", "Macintosh; Intel Mac OS X 10_15_7"),
-        Os::Linux => ("\"Linux\"", "X11; Linux x86_64"),
-        Os::Android => ("\"Android\"", "Linux; Android 10; K"),
-        Os::Ios => unreachable!("no Chromium profile for iOS"),
-    };
-    let mobile = os == Os::Android;
-    let safari = if mobile {
-        "Mobile Safari/537.36"
+    let exchange = if signed_exchange {
+        ",application/signed-exchange;v=b3;q=0.7"
     } else {
-        "Safari/537.36"
+        ""
     };
-    let user_agent = format!(
-        "Mozilla/5.0 ({ua_os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{chromium_major}.0.0.0 {safari}{ua_product}"
-    );
-    vec![
-        (
-            "sec-ch-ua".into(),
-            chromium_sec_ch_ua(chromium_major, brand, brand_major),
-        ),
-        (
-            "sec-ch-ua-mobile".into(),
-            if mobile { "?1" } else { "?0" }.into(),
-        ),
-        ("sec-ch-ua-platform".into(), platform.into()),
-        ("upgrade-insecure-requests".into(), "1".into()),
-        ("user-agent".into(), user_agent),
-        ("accept".into(), chromium_navigation_accept(chromium_major)),
-        ("sec-fetch-site".into(), "none".into()),
-        ("sec-fetch-mode".into(), "navigate".into()),
-        ("sec-fetch-user".into(), "?1".into()),
-        ("sec-fetch-dest".into(), "document".into()),
-        ("accept-encoding".into(), "gzip, deflate, br, zstd".into()),
-        ("accept-language".into(), "en-US,en;q=0.9".into()),
-        ("priority".into(), "u=0, i".into()),
-    ]
-}
-
-fn chromium_sec_ch_ua(chromium_major: u32, brand: &str, brand_major: u32) -> String {
-    chromium_brand_list(
-        chromium_major,
-        brand,
-        &brand_major.to_string(),
-        &chromium_major.to_string(),
-        BrandListKind::Short,
+    format!(
+        "text/html,application/xhtml+xml,application/xml;q=0.9,{jxl}image/avif,image/webp,image/apng,*/*;q=0.8{exchange}"
     )
 }
-
-pub fn set_header(headers: &mut [(String, String)], name: &str, value: impl Into<String>) {
-    if let Some((_, v)) = headers.iter_mut().find(|(k, _)| k == name) {
-        *v = value.into();
-    }
-}
-
-pub const CHROMIUM_ACCEPT_ENCODING_NO_ZSTD: &str = "gzip, deflate, br";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BrandListKind {

@@ -45,6 +45,7 @@ pub fn build_websocket(
             push("Accept-Encoding", accept_encoding);
             push("Sec-WebSocket-Version", "13".into());
             push("Origin", origin.clone());
+            push("Sec-WebSocket-Extensions", "permessage-deflate".into());
             push("Sec-WebSocket-Key", key.into());
             push("Connection", "Upgrade".into());
             if let Some(c) = cookie {
@@ -67,6 +68,7 @@ pub fn build_websocket(
             push("Connection", "Upgrade".into());
             push("Sec-WebSocket-Key", key.into());
             push("Sec-WebSocket-Version", "13".into());
+            push("Sec-WebSocket-Extensions", "permessage-deflate".into());
             push("Host", host_header(ws_uri));
             push("Accept-Encoding", accept_encoding);
             if let Some(c) = cookie {
@@ -127,6 +129,12 @@ pub fn build_websocket(
                 push("Cookie", c);
             }
             push("Sec-WebSocket-Key", key.into());
+            if family == Family::Chromium {
+                push(
+                    "Sec-WebSocket-Extensions",
+                    "permessage-deflate; client_max_window_bits".into(),
+                );
+            }
         }
     }
 
@@ -136,6 +144,7 @@ pub fn build_websocket(
         "upgrade",
         "sec-websocket-key",
         "sec-websocket-version",
+        "sec-websocket-extensions",
         "cookie",
     ];
     let caller = caller.into_iter().filter(|(name, _)| {
