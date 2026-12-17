@@ -47,8 +47,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - gzip and deflate bodies decode with zlib-rs instead of miniz_oxide: 90 MiB of
   HTML-like text in 154 ms instead of 256.
 - `blocked_by` scans a page once, without a lowercase copy of it first.
-- The CLI binary is 2.9 MB smaller (8.5 instead of 11.4 MB on Windows): it is
-  built with `panic = "abort"`.
+- The CLI binary is smaller: 7.7 instead of 11.3 MB on Windows x64, 9.0
+  instead of 10.8 MB on Linux x64 and 7.0 instead of 9.1 MB on macOS arm64,
+  partly because it is now built with `panic = "abort"`.
 - Building from source compiles fewer crates: 13 fewer because koon reads the
   system's nameserver without `hickory-resolver` (Windows, Linux and macOS
   answer as before), and 20 fewer because it writes its own DNS messages, SOCKS5
